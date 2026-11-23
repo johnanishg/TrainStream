@@ -50,6 +50,7 @@ class TrainStreamSession:
         self.fused = None  # trainstream.fused.Fused: the fused norm / RoPE / MLP kernels installed
         self.lora_layers: List[nn.Module] = []  # PEFT LoRA Linears routed through trainstream.lora
         self.expert_pagers: list = []  # trainstream.experts.ExpertPager per paged stack of MoE experts
+        self.embedding = None  # trainstream.embed.HostEmbedding: a frozen input embedding kept in host RAM
         self.front = None  # trainstream.fused.FrontPolicy: which gated MLPs keep no gate / up outputs
         self.attention: Optional[AttentionSelector] = None
         self.peer = None  # trainstream.peer.PeerPool once set up
@@ -143,6 +144,9 @@ class TrainStreamSession:
         for ep in self.expert_pagers:
             ep.remove()
         self.expert_pagers = []
+        if self.embedding is not None:
+            self.embedding.remove()
+            self.embedding = None
         for m in self.model.modules():
             if "_apply" in m.__dict__:
                 del m.__dict__["_apply"]
@@ -395,6 +399,8 @@ class TrainStreamSession:
         }
         if self.expert_pagers:
             out["experts"] = experts.stats(self.expert_pagers)
+        if self.embedding is not None:
+            out["embedding"] = dict(host_bytes=self.embedding.nbytes, rows=int(self.embedding.table.shape[0]))
         if self.attention is not None:
             out["attention"] = dict(mode=self.attention.mode, backend=self.attention.choice,
                                     timings_ms=dict(self.attention.timings))
@@ -566,6 +572,7 @@ def wrap(
     offload: Union[str, bool] = "auto",
     activation_offload: Union[str, float, bool] = "auto",
     param_offload: Union[str, float, bool, Sequence[int]] = "auto",
+    embed_offload: Union[str, bool] = "auto",
     blocks: Optional[Sequence[nn.Module]] = None,
     device: Optional[Union[str, torch.device]] = None,
     moment_dtype: str = "auto",
@@ -879,6 +886,14 @@ def wrap(
             memory plan's target; an int: that many bytes per GPU; False: off.
             With it active, unwrap() is collective too.
         vram_headroom: fraction of the usable VRAM the planner leaves free.
+        embed_offload: keep a frozen input embedding (a plain nn.Embedding
+            that is not tied to the output layer) in pinned host RAM: each
+            forward gathers the batch's rows straight from there on the GPU
+            (zero-copy reads over PCIe, about 10 KB per token for a 5,120-wide
+            model), and the VRAM the table held goes to blocks and
+            activations. Same values, same output. "auto" (default): when the
+            memory plan would otherwise stream transformer blocks from RAM;
+            True: whenever the embedding qualifies; False: never.
         check_memory: raise MemoryError at wrap() when the host state cannot
             fit in the available RAM, instead of failing later.
         max_inflight_bytes: cap on VRAM held by activations (and, separately,
@@ -1084,13 +1099,30 @@ def wrap(
                       for p in candidates.get(i, [])) for i in range(len(stack))]
 
     planner = None
+    from . import embed as E
+    if embed_offload not in ("auto", True, False):
+        raise ValueError(f"embed_offload must be 'auto', True or False, got {embed_offload!r}")
+    host_embed = E.candidate(model) if embed_offload else None
+    embed_bytes = host_embed.weight.numel() * host_embed.weight.element_size() if host_embed is not None else 0
+    host_embed_on = embed_offload is True and host_embed is not None  # "auto" decides with the memory plan
     if param_offload == "auto" and stack and optimizer_mode != "gpu":
         buffers = sum(b.numel() * b.element_size() for b in model.buffers())
         workspace = max(96 << 20, int(0.02 * budget.vram_total))  # cuBLAS/cuDNN workspaces, allocator slack
         fixed = (weight_bytes - sum(block_bytes)) + buffers + max_inflight_bytes + workspace
-        planner = MemoryPlanner(budget, near_bytes, fixed_vram=fixed, inflight_bytes=max_inflight_bytes,
-                                margin=vram_headroom, window_block_bytes=max(block_bytes) if block_bytes else None)
-        paged_blocks = sorted(planner.initial_paged())
+        if host_embed_on:
+            fixed -= embed_bytes
+
+        def plan():
+            p = MemoryPlanner(budget, near_bytes, fixed_vram=fixed, inflight_bytes=max_inflight_bytes,
+                              margin=vram_headroom, window_block_bytes=max(block_bytes) if block_bytes else None)
+            return p, sorted(p.initial_paged())
+
+        planner, paged_blocks = plan()
+        if paged_blocks and host_embed is not None and not host_embed_on and embed_offload == "auto":
+            # blocks would stream from RAM: the lookup table, read a few rows per step, goes there first
+            host_embed_on = True
+            fixed -= embed_bytes
+            planner, paged_blocks = plan()
         if not paged_blocks:
             planner = None  # everything fits: no paging machinery at all (quantized blocks stay near)
         elif check_memory and not planner.fits_at_all():
@@ -1166,9 +1198,12 @@ def wrap(
                     (host_init if p.requires_grad else frozen_init)[id(p)] = cpu
                     p.data = torch.empty(cpu.shape, dtype=cpu.dtype, device=target)
                     p.untyped_storage().resize_(0)
+                elif host_embed_on and p is host_embed.weight:
+                    continue  # HostEmbedding copies it from here into pinned RAM
                 else:
                     p.data = p.data.to(target)
         params = list(_unique_params(model))
+    embedding = E.HostEmbedding(host_embed, target) if host_embed_on else None
 
     need_profile = profile and (activation_offload == "auto" or optimizer_mode == "auto")
     hw = profile_hardware(target) if need_profile else None
@@ -1236,6 +1271,7 @@ def wrap(
                   fused_gemm=bool(fused_gemm),
                   optimizer_mode=optimizer_mode, offload=offload, activation_offload=activation_offload,
                   param_offload=param_offload, paged_blocks=len(paged_blocks), moment_dtype=opt.moment_dtype,
+                  embed_offload=embedding is not None,
                   distributed=bool(distributed),
                   distributed_backend=opt._dp["backend"] if opt._dp is not None else None,
                   accumulation_steps=opt.accumulation_steps,
@@ -1251,6 +1287,11 @@ def wrap(
                             initial_paged=len(paged_blocks), auto=planner is not None))
     session = TrainStreamSession(model, opt, hw, config, stack, paged_blocks)
     session.expert_pagers = expert_pagers
+    session.embedding = embedding
+    if embedding is not None:
+        session.events.append(f"input embedding ({embedding.nbytes / 2**30:.2f} GiB) kept in host RAM: each forward "
+                              f"reads only the batch's rows over PCIe"
+                              + (", so more blocks fit in VRAM" if embed_offload == "auto" else ""))
     if expert_pagers:
         session.events.append(f"MoE: {len(expert_pagers)} stacks of experts "
                               f"({sum(e.nbytes for e in expert_pagers) / 2**30:.2f} GiB) stay in host RAM; each layer "

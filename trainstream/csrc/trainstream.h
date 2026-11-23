@@ -211,6 +211,10 @@ at::Tensor rope(const at::Tensor& x, const at::Tensor& cos, const at::Tensor& si
 at::Tensor gated_act_forward(const at::Tensor& g, const at::Tensor& u, int64_t act);
 std::tuple<at::Tensor, at::Tensor> gated_act_backward(const at::Tensor& dh, const at::Tensor& g, const at::Tensor& u,
                                                       int64_t act);
+// Rows `ids` (a CUDA integer tensor of any shape) of a 2-D table in mapped pinned host memory
+// (pinned_empty(..., mapped=true)), gathered by a kernel on the current stream: [*ids.shape, C]
+// on ids' device. trainstream/embed.py keeps a frozen input embedding in host RAM with it.
+at::Tensor gather_rows_host(const at::Tensor& table, const at::Tensor& ids);
 
 // The front of a gated MLP on an nvfp4 base in one kernel (gemm_fp4_kernel.cu):
 //     out[p] = x W[p]^T + xa[p] sb[p]^T      h = act(out[0]) * out[1]      (two projections)

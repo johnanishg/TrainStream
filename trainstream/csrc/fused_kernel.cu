@@ -13,6 +13,8 @@
 
 #include "kernels.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -240,7 +242,38 @@ cudaError_t by_dtype(DType t, F&& f) {
   return cudaErrorInvalidValue;
 }
 
+// One block per row (grid-strided): its threads copy the row in 16-byte pieces when the layout
+// allows, else byte by byte. Reads of host memory are PCIe transactions; many rows in flight
+// at once keep the link busy.
+__global__ void gather_rows_kernel(const char* __restrict__ src, const int64_t* __restrict__ ids,
+                                   char* __restrict__ dst, int64_t n, int64_t rows, int64_t row_bytes, bool vec16) {
+  for (int64_t r = blockIdx.x; r < n; r += gridDim.x) {
+    const int64_t id = ids[r];
+    if (id < 0 || id >= rows) __trap();  // PyTorch's embedding also fails the device on a bad index
+    const char* s = src + id * row_bytes;
+    char* d = dst + r * row_bytes;
+    if (vec16) {
+      const int4* s4 = reinterpret_cast<const int4*>(s);
+      int4* d4 = reinterpret_cast<int4*>(d);
+      for (int64_t k = threadIdx.x; k < row_bytes / 16; k += blockDim.x) d4[k] = s4[k];
+    } else {
+      for (int64_t k = threadIdx.x; k < row_bytes; k += blockDim.x) d[k] = s[k];
+    }
+  }
+}
+
 }  // namespace
+
+cudaError_t gather_rows(const void* src, const int64_t* ids, void* dst, int64_t n, int64_t rows, int64_t row_bytes,
+                        int sm_count, cudaStream_t stream) {
+  if (n == 0 || row_bytes == 0) return cudaSuccess;
+  const bool vec16 = row_bytes % 16 == 0 && reinterpret_cast<uintptr_t>(src) % 16 == 0 &&
+                     reinterpret_cast<uintptr_t>(dst) % 16 == 0;
+  const int64_t blocks = std::min<int64_t>(n, static_cast<int64_t>(sm_count) * 8);
+  gather_rows_kernel<<<static_cast<unsigned>(blocks), 128, 0, stream>>>(
+      static_cast<const char*>(src), ids, static_cast<char*>(dst), n, rows, row_bytes, vec16);
+  return cudaGetLastError();
+}
 
 cudaError_t rms_norm_forward(DType x_dtype, DType w_dtype, const void* x, const void* w, void* y, float* rstd,
                              int64_t rows, int64_t cols, float eps, bool gemma, int sm_count, cudaStream_t stream,

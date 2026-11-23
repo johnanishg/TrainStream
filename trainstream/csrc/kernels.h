@@ -123,6 +123,12 @@ cudaError_t gated_act_forward(DType dtype, const void* g, const void* u, void* h
                               cudaStream_t stream, int32_t* guard = nullptr);
 cudaError_t gated_act_backward(DType dtype, const void* dh, const void* g, const void* u, void* dg, void* du, int64_t n,
                                int act, int sm_count, cudaStream_t stream, int32_t* guard = nullptr);
+// dst[r] = src[ids[r]] for n rows of row_bytes each. src is a device alias of mapped pinned host
+// memory (an embedding table kept in host RAM): only the rows asked for cross PCIe, read by the
+// kernel itself, so nothing waits on the host. An id outside [0, rows) stops the kernel with a
+// device error, like PyTorch's own embedding lookup.
+cudaError_t gather_rows(const void* src, const int64_t* ids, void* dst, int64_t n, int64_t rows, int64_t row_bytes,
+                        int sm_count, cudaStream_t stream);
 
 // The low-precision front of a gated MLP, or one LoRA Linear, in a single kernel
 // (gemm_fp4_kernel.cu): for nproj projections p,

@@ -112,6 +112,22 @@ std::tuple<at::Tensor, at::Tensor> gated_act_backward(const at::Tensor& dh, cons
   return {dg, du};
 }
 
+at::Tensor gather_rows_host(const at::Tensor& table, const at::Tensor& ids) {
+  TORCH_CHECK(!table.is_cuda() && table.is_pinned() && table.dim() == 2 && table.is_contiguous(),
+              "gather_rows_host: the table must be a contiguous 2-D tensor in pinned host memory");
+  TORCH_CHECK(ids.is_cuda() && !at::isFloatingType(ids.scalar_type()) && !at::isComplexType(ids.scalar_type()),
+              "gather_rows_host: ids must be a CUDA integer tensor");
+  c10::cuda::CUDAGuard guard(ids.device());
+  const at::Tensor i64 = ids.to(at::kLong).contiguous();
+  std::vector<int64_t> shape(ids.sizes().begin(), ids.sizes().end());
+  shape.push_back(table.size(1));
+  at::Tensor out = at::empty(shape, ids.options().dtype(table.scalar_type()));
+  const void* src = pinned_device_pointer(table);  // fails unless the allocation is mapped
+  TS_CUDA_CHECK(kernels::gather_rows(src, i64.data_ptr<int64_t>(), out.data_ptr(), i64.numel(), table.size(0),
+                                     table.size(1) * table.element_size(), sms(i64), current(i64)));
+  return out;
+}
+
 bool gemm_fp4_supported(int device) {
   if (!kernels::gemm_fp4_available()) return false;
   const int dev = resolve_device(device);

@@ -133,6 +133,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rope", &rope, py::arg("x"), py::arg("cos"), py::arg("sin"), py::arg("backward"));
   m.def("gated_act_forward", &gated_act_forward, py::arg("g"), py::arg("u"), py::arg("act"));
   m.def("gated_act_backward", &gated_act_backward, py::arg("dh"), py::arg("g"), py::arg("u"), py::arg("act"));
+  m.def("gather_rows_host", &gather_rows_host, py::arg("table"), py::arg("ids"));
   m.def("gemm_fp4_supported", &gemm_fp4_supported, py::arg("device") = -1,
         "Whether this build and GPU have TrainStream's own FP4 tensor-core kernel (consumer Blackwell, sm_120).");
   m.def("gemm_fp4_front", &gemm_fp4_front, py::arg("xq"), py::arg("xs"), py::arg("xg"), py::arg("wq"), py::arg("ws"),

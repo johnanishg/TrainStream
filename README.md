@@ -9,16 +9,24 @@ model, optimizer = trainstream.wrap(model, optimizer)
 
 TrainStream is a C++/CUDA extension for PyTorch. It uses only the C++ standard library, the CUDA runtime and PyTorch's ATen: no DeepSpeed, no bitsandbytes. Updates match `torch.optim.AdamW` (max parameter difference ≈3·10⁻⁷ after 20 steps), and activation and weight paging are bit-exact.
 
-## Unreleased (after 0.8)
+## What's new in 0.8.1
 
-- **The input embedding moves to host RAM before any layer does** (`embed_offload="auto"`). A frozen input embedding is a lookup table: a step reads only its batch's rows (5 MB of Qwen2.5-14B's 1.45 GiB at 512 tokens). When the memory plan would stream transformer blocks from RAM, the table now goes to pinned host RAM instead, and a kernel reads the rows it needs straight from there (zero-copy, on the GPU's own stream, so nothing waits for the host). The output is the same bits. Measured on Qwen2.5-14B LoRA, RTX 5090 Laptop GPU, 23 November 2026, with a large download running on the machine throughout (so absolute times are a little slower than in the 0.8 full check; each comparison ran under the same load):
+Measured in the full check of 30 November 2026 on an RTX 5090 Laptop GPU (24 GB), in WSL2 (49 GB VM) and on Windows 11 (64 GB), against the 0.8.0 check of 23 November. All 465 tests pass on Windows and in WSL (from a wheel installed with pip and with uv), and perplexity before fine-tuning is the same as 0.8.0's in every format.
 
-| Qwen2.5-14B LoRA, batch 1 × 512, 12 GB of VRAM | embedding in VRAM | embedding in host RAM | blocks in VRAM |
+- **The input embedding moves to host RAM before any layer does** (`embed_offload="auto"`). A frozen input embedding is a lookup table: a step reads only its batch's rows (5 MB of Qwen2.5-14B's 1.45 GiB at 512 tokens). When the memory plan would stream transformer blocks from RAM, the table now goes to pinned host RAM instead, and a kernel reads the rows it needs straight from there (zero-copy, on the GPU's own stream, so nothing waits for the host). The output is the same bits. The VRAM it frees holds more blocks:
+
+| Qwen2.5-14B LoRA | WSL, 0.8.0 → 0.8.1 | Windows, 0.8.0 → 0.8.1 | blocks in VRAM |
 |---|---|---|---|
-| NF4 base, Windows (alternating runs, 2 each) | 0.759 / 0.758 s | 0.681 / 0.686 s (10 % faster) | 37 → 47 of 48 |
-| NVFP4 base, Windows (alternating runs, 2 each) | 0.713 / 0.711 s | 0.673 / 0.677 s (5 % faster) | 37 → 48 |
+| NF4 base, 1 × 512, 12 GB of VRAM | 0.779 → 0.743 s | 0.730 → 0.710 s | 36–37 → 46–47 of 48 |
+| NVFP4 base, 1 × 512, 12 GB of VRAM | 0.657 → 0.630 s | 0.569 → 0.670 s (see below) | 37 → 48 |
+| `"auto"` (bf16 base), 1 × 512 | 0.968 → 0.838 s | 0.982 → 0.895 s | 28 → 31 |
+| `"auto"`, 1 × 2,048 | 3.04 → 2.84 s | 3.04 → 2.82 s | 23–24 → 25–26 |
+| `"auto"`, 1 × 512, 12 GB of VRAM | 2.13 → 1.89 s | 1.60 → 1.50 s | 9–10 → 12–13 |
+| `"auto"`, 2 × 2,048 packed | 6.76 → 6.43 s | 6.75 → 6.61 s | 22 → 25 |
 
-  Against Unsloth in WSL (`benchmarks/compare.py` through the test UI, 3 runs each): TrainStream's NF4 base now runs level with it under the 12 GB cap, 0.733 s against 0.717 s, inside the NF4 runs' 6 % spread (0.8's full check: 0.779 s against 0.711 s, Unsloth 1.10× faster). The NVFP4 base stays ahead, 0.659 s (1.09×). Without a cap, `"auto"` (bf16 base, 1 × 512) keeps 31 of 48 blocks in VRAM instead of 28: 0.876 s in WSL against 0.968 s in the 0.8 full check. Where everything already fits in VRAM (the 4-bit bases without a cap), nothing changes.
+  On Windows the GPU ran at a lower clock in this check than in 0.8.0's, for every engine: bitsandbytes was 9 % slower too, and in the uncapped NVFP4 run, which this change doesn't touch, the same FP4 matmuls took 391 ms per step against 258 ms (1,417 MHz against 2,400 MHz). Alternating runs with the option on and off in one session are the cleaner comparison there: NVFP4 base under the 12 GB cap 0.700 / 0.699 / 0.703 s → 0.669 / 0.671 / 0.670 s (4 % faster, 30 November); NF4 base 0.759 / 0.758 s → 0.681 / 0.686 s (10 % faster, 23 November).
+
+  Against Unsloth held to 12 GB of VRAM (WSL, 3 runs each): TrainStream's NF4 base takes 0.743 s against Unsloth's 0.685 s, so Unsloth is still 1.08× faster (1.10× in 0.8.0); the NVFP4 base stays ahead, 0.630 s (1.09×). Where everything already fits in VRAM (the 4-bit bases without a cap) the option doesn't engage and nothing changes. `embed_offload=False` keeps 0.8.0's behaviour.
 
 ## What's new in 0.8
 
@@ -133,40 +141,40 @@ Measured in the full check of 11 November 2026 on an RTX 5090 Laptop GPU (24 GB)
 
 ## Against other libraries (same laptop: WSL2 with a 49 GB VM, then Windows 11 with 64 GB)
 
-> TrainStream 0.8.0, full check of 23 November 2026. Each engine runs in a fresh process, 10 steps after its warm-up (TrainStream: after it has finished tuning itself), and its step time is the median of those. Where two compared engines were within 10 %, both ran 3 times and the median run counts; a win counts only when the gap is wider than the runs' spread. Every engine listed finished all its steps. Between full checks the laptop's speed moves by 5–10 % for every engine alike, so read smaller differences as noise.
+> TrainStream 0.8.1, full check of 30 November 2026. Each engine runs in a fresh process, 10 steps after its warm-up (TrainStream: after it has finished tuning itself), and its step time is the median of those. Where two compared engines were within 10 %, both ran 3 times and the median run counts; a win counts only when the gap is wider than the runs' spread. Every engine listed finished all its steps. Between full checks the laptop's speed moves by 5–10 % for every engine alike (on Windows this check ran at a lower GPU clock than 0.8.0's, for bitsandbytes as much as for TrainStream), so read smaller differences as noise.
 
 **LoRA r=16, Qwen2.5-14B, batch 1 × 512 (WSL2)**
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base (FP4 tensor cores) | 0.462 s | 16.8 GB | fastest |
-| TrainStream, NF4 base | 0.560 s (3 runs: 0.554–0.572) | 16.8 GB | 1.21× |
-| bitsandbytes QLoRA (NF4) + PEFT | 0.589 s (3 runs: 0.577–0.605) | 17.4 GB | 1.27× |
-| Unsloth (4-bit) | 0.714 s | 11.5 GB | 1.55× |
-| bitsandbytes QLoRA + Liger kernels | 0.804 s | 12.0 GB | 1.74× |
-| bitsandbytes QLoRA + gradient checkpointing | 0.856 s | 12.7 GB | 1.85× |
-| TrainStream (auto: exact bf16 base, 20 of 48 layers streamed) | 0.968 s | 21.6 GB | 2.09× |
+| TrainStream, NVFP4 base (FP4 tensor cores) | 0.451 s | 16.8 GB | fastest |
+| TrainStream, NF4 base | 0.537 s (3 runs: 0.536–0.541) | 16.8 GB | 1.19× |
+| bitsandbytes QLoRA (NF4) + PEFT | 0.570 s (3 runs: 0.550–0.571) | 17.4 GB | 1.26× |
+| Unsloth (4-bit) | 0.691 s | 11.5 GB | 1.53× |
+| bitsandbytes QLoRA + Liger kernels | 0.787 s | 12.0 GB | 1.74× |
+| TrainStream (auto: exact bf16 base, 17 of 48 layers streamed) | 0.838 s | 21.5 GB | 1.86× |
+| bitsandbytes QLoRA + gradient checkpointing | 0.843 s | 12.7 GB | 1.87× |
 
 **LoRA r=16, Qwen2.5-14B, batch 1 × 2048 (WSL2)**
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base | 1.39 s | 21.2 GB | fastest |
-| TrainStream, NF4 base | 1.99 s | 19.3 GB | 1.43× |
-| Unsloth (4-bit) | 2.48 s | 11.7 GB | 1.79× |
-| bitsandbytes QLoRA + Liger kernels | 2.62 s | 13.0 GB | 1.89× |
-| bitsandbytes QLoRA + gradient checkpointing | 2.80 s | 16.3 GB | 2.02× |
-| TrainStream (auto) | 3.04 s | 22.5 GB | 2.19× |
+| TrainStream, NVFP4 base | 1.32 s | 21.2 GB | fastest |
+| TrainStream, NF4 base | 1.91 s | 19.2 GB | 1.45× |
+| Unsloth (4-bit) | 2.46 s | 11.7 GB | 1.87× |
+| bitsandbytes QLoRA + Liger kernels | 2.52 s | 13.0 GB | 1.91× |
+| bitsandbytes QLoRA + gradient checkpointing | 2.69 s | 16.3 GB | 2.04× |
+| TrainStream (auto) | 2.84 s | 22.6 GB | 2.15× |
 
 **LoRA r=16, Qwen2.5-14B, batch 1 × 512, every engine held to 12 GB of VRAM (WSL2)**
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base | 0.657 s (3 runs: 0.655–0.705) | 11.8 GB | fastest |
-| Unsloth (4-bit) | 0.711 s (3 runs: 0.711–0.716) | 11.4 GB | 1.08× |
-| TrainStream, NF4 base | 0.779 s (3 runs: 0.774–0.795) | 11.6 GB | 1.18× |
-| bitsandbytes QLoRA + Liger kernels | 0.800 s | 12.0 GB | 1.22× |
-| TrainStream (auto) | 2.13 s | 11.7 GB | 3.23× |
+| TrainStream, NVFP4 base | 0.630 s (3 runs: 0.627–0.646) | 11.8 GB | fastest |
+| Unsloth (4-bit) | 0.685 s (3 runs: 0.683–0.687) | 11.4 GB | 1.09× |
+| TrainStream, NF4 base | 0.743 s (3 runs: 0.735–0.747) | 11.5 GB | 1.18× |
+| bitsandbytes QLoRA + Liger kernels | 0.805 s | 12.0 GB | 1.28× |
+| TrainStream (auto) | 1.89 s | 11.8 GB | 2.99× |
 
 bitsandbytes QLoRA, with or without gradient checkpointing, ran out of memory under the 12 GB cap in earlier runs, so the full check leaves it out.
 
@@ -174,11 +182,11 @@ bitsandbytes QLoRA, with or without gradient checkpointing, ran out of memory un
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base | 3.70 s | 19.9 GB | fastest |
-| TrainStream, NF4 base | 5.50 s (3 runs: 5.47–5.51) | 19.8 GB | 1.49× |
-| bitsandbytes QLoRA + Liger kernels | 5.99 s (3 runs: 5.98–5.99) | 14.4 GB | 1.62× |
-| bitsandbytes QLoRA + gradient checkpointing | 6.47 s | 21.0 GB | 1.75× |
-| TrainStream (auto) | 6.76 s | 21.2 GB | 1.83× |
+| TrainStream, NVFP4 base | 3.54 s | 19.9 GB | fastest |
+| TrainStream, NF4 base | 5.31 s (3 runs: 5.30–5.42) | 19.8 GB | 1.50× |
+| bitsandbytes QLoRA + Liger kernels | 5.74 s (3 runs: 5.72–5.82) | 14.4 GB | 1.62× |
+| bitsandbytes QLoRA + gradient checkpointing | 6.20 s | 21.0 GB | 1.75× |
+| TrainStream (auto) | 6.43 s | 21.3 GB | 1.82× |
 
 Unsloth isn't compared here: it patches attention itself, so the harness can't check that attention stays inside each packed document.
 
@@ -186,61 +194,61 @@ Unsloth isn't compared here: it patches attention itself, so the harness can't c
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream (auto) | 1.09 s | 18.8 GB | fastest |
-| Stock PyTorch | 1.62 s | 32.4 GB | 1.48× (spills past VRAM) |
-| DeepSpeed ZeRO-2, optimizer offload | 1.76 s | 13.3 GB | 1.61× |
+| TrainStream (auto) | 1.07 s | 18.8 GB | fastest |
+| Stock PyTorch | 1.42 s | 32.4 GB | 1.33× (spills past VRAM) |
+| DeepSpeed ZeRO-2, optimizer offload | 1.75 s | 13.3 GB | 1.64× |
 
 **The same on Windows 11 (64 GB RAM; Unsloth, Liger and DeepSpeed aren't installed there)**
 
 | Engine | LoRA 14B, 1 × 512 | LoRA 14B, 1 × 2048 | 14B, 12 GB VRAM | 14B, packed | Full fine-tune 1.5B |
 |---|---|---|---|---|---|
-| TrainStream, NVFP4 base | **0.394 s** | **1.40 s** | **0.569 s** | **3.73 s** | — |
-| TrainStream, NF4 base | 0.521 s | 2.00 s | 0.730 s | 5.40 s | — |
-| TrainStream (auto) | 0.982 s | 3.04 s | 1.60 s | 6.75 s | **1.09 s** |
-| bitsandbytes QLoRA (NF4) + PEFT | 0.571 s | spills past VRAM | out of memory | left out (hit the time limit in an earlier run) | — |
-| bitsandbytes QLoRA + gradient checkpointing | 0.822 s | 2.99 s | out of memory | 6.62 s | — |
-| Stock PyTorch | spills past VRAM | spills past VRAM | — | — | 1.72 s (spills) |
+| TrainStream, NVFP4 base | **0.502 s** | **1.40 s** | **0.670 s** | **3.74 s** | — |
+| TrainStream, NF4 base | 0.561 s | 2.05 s | 0.710 s | 5.46 s | — |
+| TrainStream (auto) | 0.895 s | 2.82 s | 1.50 s | 6.61 s | **1.11 s** |
+| bitsandbytes QLoRA (NF4) + PEFT | 0.621 s | spills past VRAM | out of memory | left out (hit the time limit in an earlier run) | — |
+| bitsandbytes QLoRA + gradient checkpointing | 0.897 s | 2.98 s | out of memory | 6.52 s | — |
+| Stock PyTorch | spills past VRAM | spills past VRAM | — | — | 1.45 s (spills) |
 
 - With an NVFP4 base TrainStream had the fastest step in every 14B scenario, in WSL and on Windows, including under the 12 GB cap. NVFP4 costs quality (see the perplexity table below).
-- With an NF4 base, the format bitsandbytes and Unsloth use, TrainStream was ahead of every rival in every scenario except under the 12 GB cap, where Unsloth was 1.10× faster: there TrainStream streams 12 of the 48 4-bit layers from RAM and Unsloth keeps them all in VRAM. At 512 tokens its lead over bitsandbytes is small (1.05× in WSL, 1.09× on Windows).
+- With an NF4 base, the format bitsandbytes and Unsloth use, TrainStream was ahead of every rival in every scenario except under the 12 GB cap, where Unsloth was 1.08× faster (1.10× in 0.8.0). TrainStream now keeps 46 of the 48 4-bit layers in VRAM there (36 in 0.8.0); Unsloth keeps them all. At 512 tokens its lead over bitsandbytes is small (1.06× in WSL, 1.11× on Windows).
 - When it has room, TrainStream holds more in VRAM than Unsloth (16.8 GB against 11.5 GB at 512 tokens) because it plans up to a VRAM target; held to 12 GB it fits like Unsloth does.
-- `"auto"` with 49–64 GB of RAM keeps the 14B base exact in bf16 and streams 20–26 of its 48 layers from RAM. That is slower than the 4-bit engines and changes no weight.
-- The full fine-tune: TrainStream keeps its activations in VRAM and stays at 18.8 GB, 1.48× faster than stock PyTorch in WSL and 1.58× on Windows. Stock PyTorch peaks at 32.4 GB, more than the GPU's 24 GB, so its step time depends on how the driver spills into system RAM.
+- `"auto"` with 49–64 GB of RAM keeps the 14B base exact in bf16 and streams 17–23 of its 48 layers from RAM (35–36 under the 12 GB cap). That is slower than the 4-bit engines and changes no weight.
+- The full fine-tune: TrainStream keeps its activations in VRAM and stays at 18.8 GB, 1.33× faster than stock PyTorch in WSL and 1.31× on Windows. Stock PyTorch peaks at 32.4 GB, more than the GPU's 24 GB, so its step time depends on how the driver spills into system RAM.
 - Stock PyTorch and DeepSpeed in the 14B scenarios, and bitsandbytes without checkpointing at 2,048 tokens, don't fit in 24 GB of VRAM: in earlier runs the driver spilled into system RAM at 46–371 s per step, so the full check leaves them out.
-- In three places TrainStream was clearly slower in WSL than on Windows: the NVFP4 base at 512 tokens by 17 % (0.462 s against 0.394 s; the GPU drew 111 W against 170 W), and under the 12 GB cap the NVFP4 base by 16 % (WSL paged the activations, Windows recomputed them) and `"auto"` by 33 %. Everywhere else every engine was within 7 % of its time in the other environment.
+- Between the two environments, every engine was within 11 % of its time in the other, except `"auto"` under the 12 GB cap, 26 % slower in WSL (1.89 s against 1.50 s; 33 % in 0.8.0). In this check most engines, bitsandbytes included, were faster in WSL, the opposite of 0.8.0's, because Windows ran at the lower GPU clock.
 
 **Perplexity against bf16** (`benchmarks/quality.py`, held-out Python standard-library source; lower is better)
 
 | Format | Qwen2.5-14B | after 20 LoRA steps | Qwen2.5-1.5B | after 40 LoRA steps |
 |---|---|---|---|---|
-| int8 | −0.00 % | −0.03 % | +0.02 % | −0.00 % |
-| FP8 (tensor cores) | +0.89 % | +0.79 % | +1.70 % | +1.43 % |
-| NF4 | +3.10 % | +2.78 % | +5.94 % | +4.95 % |
-| NF4, `keep_precise="auto"` | +2.89 % | +2.59 % | +5.27 % | +4.27 % |
-| NF4, `error_rank=16` (LoftQ) | +3.06 % | +2.68 % | +5.76 % | +4.04 % |
-| NF4, `double_quant=True` | +2.79 % | +2.59 % | +5.96 % | +4.95 % |
-| NVFP4, weights only (bf16 matmuls) | +2.63 % | +2.27 % | +5.42 % | +5.03 % |
-| NVFP4 (tensor cores) | +5.19 % | +4.42 % | +10.86 % | +10.28 % |
-| NVFP4 with `outliers=0.01` | +4.78 % | +4.43 % | +8.99 % | +8.43 % |
-| NVFP4, `error_rank=16` (LoftQ) | +5.14 % | +4.67 % | +10.85 % | +8.76 % |
-| NVFP4, `nvfp4_backward=True` | +5.19 % | +4.65 % | +10.86 % | +10.02 % |
+| int8 | −0.00 % | −0.02 % | +0.02 % | −0.01 % |
+| FP8 (tensor cores) | +0.89 % | +0.70 % | +1.70 % | +1.54 % |
+| NF4 | +3.10 % | +2.83 % | +5.94 % | +5.02 % |
+| NF4, `keep_precise="auto"` | +2.89 % | +2.71 % | +5.27 % | +4.26 % |
+| NF4, `error_rank=16` (LoftQ) | +3.06 % | +2.75 % | +5.76 % | +4.06 % |
+| NF4, `double_quant=True` | +2.79 % | +2.65 % | +5.96 % | +4.95 % |
+| NVFP4, weights only (bf16 matmuls) | +2.63 % | +2.31 % | +5.42 % | +5.00 % |
+| NVFP4 (tensor cores) | +5.19 % | +4.81 % | +10.86 % | +10.38 % |
+| NVFP4 with `outliers=0.01` | +4.78 % | +4.15 % | +8.99 % | +8.48 % |
+| NVFP4, `error_rank=16` (LoftQ) | +5.14 % | +4.63 % | +10.85 % | +8.76 % |
+| NVFP4, `nvfp4_backward=True` | +5.19 % | +5.06 % | +10.86 % | +10.16 % |
 
 The LoRA steps above use learning rate 2e-4. PiSSA needs a lower one, so it was measured at 2e-5, together with the formats it is compared with:
 
 | Format, LoRA at 2e-5 | Qwen2.5-14B | after 20 LoRA steps | Qwen2.5-1.5B | after 40 LoRA steps |
 |---|---|---|---|---|
-| NF4 | +3.10 % | +3.04 % | +5.94 % | +5.64 % |
-| NF4, `lora_init="pissa"` | +2.96 % | +1.94 % | +5.47 % | +4.57 % |
-| NVFP4 (tensor cores) | +5.19 % | +5.23 % | +10.86 % | +10.59 % |
-| NVFP4, `lora_init="pissa"` | +5.27 % | +4.03 % | +10.20 % | +8.81 % |
+| NF4 | +3.10 % | +3.09 % | +5.94 % | +5.66 % |
+| NF4, `lora_init="pissa"` | +2.96 % | +1.97 % | +5.47 % | +4.55 % |
+| NVFP4 (tensor cores) | +5.19 % | +4.67 % | +10.86 % | +10.49 % |
+| NVFP4, `lora_init="pissa"` | +5.27 % | +4.52 % | +10.20 % | +8.81 % |
 
-bf16 itself: 2.300 (14B) and 3.251 (1.5B) on 16 and 64 windows of 1,024 tokens. NVFP4's 4-bit weights alone cost less than NF4; its extra loss comes from quantizing the activations. On 1.5B the short fine-tune at 2e-4 raised bf16's own held-out perplexity (3.251 → 3.306), so compare the formats with each other there. The columns before fine-tuning repeat exactly from run to run. The ones after it don't, since training on the GPU isn't bit-exact: across the saved runs the NF4 formats moved by up to 0.2 points and the NVFP4 formats by up to about 1 point, so differences that small there are noise.
+bf16 itself: 2.300 (14B) and 3.251 (1.5B) on 16 and 64 windows of 1,024 tokens. NVFP4's 4-bit weights alone cost less than NF4; its extra loss comes from quantizing the activations. On 1.5B the short fine-tune at 2e-4 raised bf16's own held-out perplexity (3.251 → 3.306), so compare the formats with each other there. The columns before fine-tuning repeat exactly from run to run. The ones after it don't, since training on the GPU isn't bit-exact: across the saved runs the NF4 formats moved by up to 0.2 points and the NVFP4 formats by up to about 1 point, so differences that small there are noise. In this check PiSSA's gain at 2e-5 was larger than that variation for NF4 on both models and for NVFP4 on 1.5B; for NVFP4 on 14B (+4.52 % against +4.67 %) it was within it (it was 1.20 points in 0.8.0's).
 
 Each engine runs in a fresh process with the same model, random-token data (the packed scenario: random documents of 64–2,048 tokens), LoRA settings (r=16, all projections), learning rate and loop. Each computes its loss its own recommended way: TrainStream in chunks from the hidden states, Liger with its fused linear cross-entropy, Unsloth with its own, the others through the model. Re-run with `benchmarks/compare.py` and `benchmarks/quality.py`.
 
 ## Results (RTX 5090 Laptop GPU 24 GB, 64 GB RAM)
 
-Measured with TrainStream 0.1–0.4, when each feature arrived: these rows show what fits and how, not today's speed (the comparison above is 0.8.0).
+Measured with TrainStream 0.1–0.4, when each feature arrived: these rows show what fits and how, not today's speed (the comparison above is 0.8.1).
 
 | Workload | Stock PyTorch | TrainStream |
 |---|---|---|
@@ -262,7 +270,7 @@ Offloading costs throughput when a model already fits, which is why `offload="au
 - The CUDA toolkit matching PyTorch's CUDA major version, and a C++ compiler (Visual Studio 2022+ Build Tools with "Desktop development with C++" on Windows, GCC 11+ on Linux)
 - Optional, for the Hugging Face integration: `transformers`, `accelerate`, and `peft` for LoRA (all three come with `trainstream[hf]`)
 
-Tested on an RTX 5090 Laptop GPU with Windows 11 (PyTorch 2.14.1, CUDA 13.4, MSVC, Python 3.14), where all 457 tests pass with no warnings, and Ubuntu 24.04 under WSL2 (PyTorch 2.14.1, CUDA 13.3, GCC 13.3, Python 3.12), where all 457 pass as well (with bitsandbytes 0.50.2 installed for the NF4 comparison), both from a wheel installed with pip and with uv. Installs were checked with pip and with uv 0.13 (`uv pip install`, `uv sync` in a project, and building from the sdist) on both. Native Linux and other GPUs are untested.
+Tested on an RTX 5090 Laptop GPU with Windows 11 (PyTorch 2.14.1, CUDA 13.4, MSVC, Python 3.14), where all 465 tests pass with no warnings, and Ubuntu 24.04 under WSL2 (PyTorch 2.14.1, CUDA 13.3, GCC 13.3, Python 3.12), where all 465 pass as well (with bitsandbytes 0.50.2 installed for the NF4 comparison), both from a wheel installed with pip and with uv. Installs were checked with pip and with uv 0.13 (`uv pip install`, `uv sync` in a project, and building from the sdist) on both. Native Linux and other GPUs are untested.
 
 ## Install
 

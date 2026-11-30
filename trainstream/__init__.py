@@ -39,7 +39,7 @@ from .packing import PackedCollator, pack_sequences
 from .quant import init_lora_from_error, pissa_to_lora, quantize_model
 from .wrapper import TrainStreamSession, memory_report, unwrap, wrap
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 __all__ = [
     "wrap",

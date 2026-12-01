@@ -143,6 +143,14 @@ class AttentionSelector:
         self._masked_noted = False
         self._handles = [model.register_forward_pre_hook(self._pre, with_kwargs=True),
                          model.register_forward_hook(self._post, always_call=True)]
+        # A block run again inside backward by someone else's activation checkpointing (Hugging
+        # Face's gradient_checkpointing_enable) runs outside the model's forward and its order:
+        # it enters the order its forward ran with, or the recomputation picks another kernel and
+        # torch.utils.checkpoint refuses the mismatched saved tensors.
+        self._block_ctx: Dict[int, List] = {}
+        for b in self.blocks:
+            self._handles.append(b.register_forward_pre_hook(self._block_pre))
+            self._handles.append(b.register_forward_hook(self._block_post, always_call=True))
         if self.choice is not None:
             self._apply()
 
@@ -204,6 +212,21 @@ class AttentionSelector:
             self._ctx.__exit__(None, None, None)
             self._ctx = None
 
+    def _block_pre(self, module, args):
+        ctx = None
+        if torch._C._current_graph_task_id() != -1:  # recomputed inside backward
+            order = getattr(module, "_ts_sdpa_order", None)
+            if order:
+                ctx = sdpa_kernel(order, set_priority=True)
+                ctx.__enter__()
+        self._block_ctx.setdefault(id(module), []).append(ctx)
+
+    def _block_post(self, module, args, output):
+        stack = self._block_ctx.get(id(module))
+        ctx = stack.pop() if stack else None
+        if ctx is not None:
+            ctx.__exit__(None, None, None)
+
     def remove(self) -> None:
         if self._ctx is not None:
             self._ctx.__exit__(None, None, None)
@@ -211,5 +234,10 @@ class AttentionSelector:
         for h in self._handles:
             h.remove()
         self._handles.clear()
+        for stack in self._block_ctx.values():
+            for ctx in reversed(stack):
+                if ctx is not None:
+                    ctx.__exit__(None, None, None)
+        self._block_ctx.clear()
         for b in self.blocks:
             b.__dict__.pop("_ts_sdpa_order", None)

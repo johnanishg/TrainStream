@@ -254,6 +254,7 @@ class OffloadAdamW(torch.optim.Optimizer):
         self._resident: Optional[torch.optim.AdamW] = None
         self._suspended: Optional[dict] = None
         self._post_step_cb = None
+        self._resident_cb = None  # after each step in resident mode (CUDA graphs: trainstream.graphs)
         self._last_norm: Optional[float] = None
 
         self._dp = None
@@ -621,6 +622,12 @@ class OffloadAdamW(torch.optim.Optimizer):
         return loss
 
     def _resident_step(self, closure):
+        loss = self._resident_update(closure)
+        if self._resident_cb is not None:
+            self._resident_cb()
+        return loss
+
+    def _resident_update(self, closure):
         loss = None
         if closure is not None:
             with torch.enable_grad():

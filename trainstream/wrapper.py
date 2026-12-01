@@ -55,6 +55,8 @@ class TrainStreamSession:
         self.attention: Optional[AttentionSelector] = None
         self.peer = None  # trainstream.peer.PeerPool once set up
         self._peer_step: Optional[int] = None
+        self.graphs = None  # trainstream.graphs.BlockGraphs once the run qualifies for CUDA graphs
+        self._graphs_reason: Optional[str] = None  # why it does not (when it does not)
 
     # -- install / teardown ----------------------------------------------------------
     def install(self, frozen_init=None) -> None:
@@ -114,6 +116,7 @@ class TrainStreamSession:
             self.activations.note_unkept(nbytes)
 
     def teardown(self, materialize: bool = True) -> None:
+        self._stop_graphs()
         if self.pager is not None:
             self.paged_blocks = sorted(self.pager.remote)
         self.optimizer.detach()
@@ -163,10 +166,58 @@ class TrainStreamSession:
             return True
         if self._resident_check_step is not None:
             return True
+        if self.graphs is not None and self.graphs.waiting:
+            return True  # the blocks are about to be recorded as CUDA graphs
         return self.config.get("offload") == "auto" and not self.optimizer.resident and self.steps < 2
+
+    # -- CUDA graphs -------------------------------------------------------------------
+    def _graphs_off(self, why: str) -> None:
+        if self._graphs_reason == why:
+            return
+        self._graphs_reason = why
+        self.events.append(f"CUDA graphs: off ({why})")
+        if self.config.get("cuda_graphs") is True:
+            warnings.warn(f"TrainStream: cuda_graphs=True, but the blocks cannot run as CUDA graphs here: {why}",
+                          stacklevel=3)
+
+    def _start_graphs(self) -> None:
+        """Once the run is resident: record the blocks as CUDA graphs when it qualifies."""
+        mode = self.config.get("cuda_graphs", "auto")
+        if mode is False or self.graphs is not None:
+            return
+        from . import graphs
+        why = graphs.ineligible(self)
+        if why is not None:
+            self._graphs_off(why)
+            return
+        self._graphs_reason = None
+        self.graphs = graphs.BlockGraphs(self, mode)
+        self.graphs.install()
+        self.optimizer._resident_cb = self._resident_after_step
+        self.events.append(f"CUDA graphs: the {len(self.blocks)} blocks are recorded once their inputs have been the "
+                           f"same for {graphs.STABLE_STEPS} steps")
+
+    def _stop_graphs(self) -> None:
+        if self.graphs is not None:
+            self.graphs.remove()
+            self.graphs = None
+        self.optimizer._resident_cb = None
+
+    def _resident_after_step(self) -> None:
+        self.steps += 1
+        if self.graphs is not None:
+            self.graphs.after_step()
 
     # -- resident switch -------------------------------------------------------------
     def _after_step(self) -> None:
+        self._settle_step()
+        if (self.graphs is None and self._graphs_reason is None and self.config.get("cuda_graphs", "auto") is not False
+                and not self.optimizer.resident and not self.adapting):
+            from . import graphs
+            # settled without the resident switch: say once why the blocks stay eager
+            self._graphs_off(graphs.ineligible(self) or "the optimizer runs on the host")
+
+    def _settle_step(self) -> None:
         self.steps += 1
         if self._peer_step is not None and self.steps == self._peer_step:
             self._peer_step = None
@@ -205,6 +256,7 @@ class TrainStreamSession:
             self.events.append("model fits in VRAM: switched to resident fused AdamW")
             if self.config.get("verbose"):
                 print("[trainstream] the model fits in VRAM with a stock optimizer; offloading switched off")
+            self._start_graphs()
 
     def _refine_plan(self) -> None:
         dev = self.optimizer.device
@@ -330,6 +382,8 @@ class TrainStreamSession:
         self._applying = True
         try:
             if opt.resident:
+                if self.graphs is not None:
+                    self.graphs.invalidate("the model was moved or cast")
                 out = orig(fn, *args, **kwargs)
                 if moving:
                     opt.load_state_dict(opt._resident.state_dict())  # moments follow the params
@@ -399,6 +453,13 @@ class TrainStreamSession:
         }
         if self.expert_pagers:
             out["experts"] = experts.stats(self.expert_pagers)
+        mode = self.config.get("cuda_graphs", "auto")
+        if self.graphs is not None:
+            out["graphs"] = self.graphs.describe()
+        elif mode is not False:
+            out["graphs"] = dict(mode=mode, state="off" if self._graphs_reason else "not started",
+                                 reason=self._graphs_reason, blocks=len(self.blocks), captures=0, capture_s=0.0,
+                                 pool_bytes=0, replays=0, eager={})
         if self.embedding is not None:
             out["embedding"] = dict(host_bytes=self.embedding.nbytes, rows=int(self.embedding.table.shape[0]))
         if self.attention is not None:
@@ -616,6 +677,7 @@ def wrap(
     moe_cache: Union[str, int, bool, None] = "auto",
     moe_capacity: Optional[int] = None,
     peer: Union[str, int, bool] = "auto",
+    cuda_graphs: Union[str, bool] = "auto",
     verbose: bool = False,
 ):
     """Enable TrainStream offloading for `model` and return ``(model, optimizer)``.
@@ -885,6 +947,25 @@ def wrap(
             the host link, each GPU contributes half the headroom under the
             memory plan's target; an int: that many bytes per GPU; False: off.
             With it active, unwrap() is collective too.
+        cuda_graphs: run each block's forward and backward as two recorded CUDA
+            graphs instead of launching their kernels one by one from Python.
+            At small batches the host launches kernels slower than the GPU
+            runs them; replayed graphs keep the GPU busy (and at a higher
+            clock). The same kernels on the same memory: gradients are
+            bit-identical. "auto" (default) records them between two steps
+            once TrainStream has settled on running with nothing moving
+            during a step (the optimizer in VRAM, every block's weights in
+            VRAM as bf16 or as fp8 / nvfp4 on tensor cores, activations kept,
+            one process) and the blocks' inputs have had the same shapes for
+            two steps; anything else (no gradients, eval mode, other input
+            shapes, two forwards before a backward, activation checkpointing,
+            changed adapters) runs eagerly as before (trainstream.graphs has
+            the full list). The graphs hold one step's activations in a
+            memory pool of their own. A training forward through graphed
+            blocks leaves a Hugging Face KV cache empty (training never reads
+            it). memory_report()["graphs"] shows the state, replays and why
+            any call ran eagerly. True: the same, and a warning when the run
+            does not qualify; False: never.
         vram_headroom: fraction of the usable VRAM the planner leaves free.
         embed_offload: keep a frozen input embedding (a plain nn.Embedding
             that is not tied to the output layer) in pinned host RAM: each
@@ -949,6 +1030,10 @@ def wrap(
         raise ValueError(f"disk_lookahead must be 'auto' or a number of blocks (>= 1), got {disk_lookahead!r}")
     if not (peer in ("auto", False, None) or (isinstance(peer, int) and not isinstance(peer, bool) and peer >= 0)):
         raise ValueError(f"peer must be 'auto', False or a number of bytes per GPU, got {peer!r}")
+    if cuda_graphs not in ("auto", True, False, None):
+        raise ValueError(f"cuda_graphs must be 'auto', True or False, got {cuda_graphs!r}")
+    if cuda_graphs is None:
+        cuda_graphs = False
     params = list(_unique_params(model))
     if not params:
         raise ValueError("trainstream.wrap needs a model with parameters")
@@ -1280,6 +1365,7 @@ def wrap(
                   fp8_gradients=bool(opt.fp8_gradients), lora_chunks=lora_chunks, moe_paging=bool(expert_pagers), moe_cache=moe_cache_bytes,
                   moe_capacity=moe_capacity if expert_pagers else None,
                   max_activation_slowdown=max_activation_slowdown, max_inflight_bytes=max_inflight_bytes,
+                  cuda_graphs=cuda_graphs,
                   verbose=verbose, _reserved=reserved, _act_forced=act_forced, _disk=disk,
                   disk_lookahead=disk_lookahead,
                   _vram_target=planner.target if planner is not None else int(budget.vram_usable * (1 - vram_headroom)),

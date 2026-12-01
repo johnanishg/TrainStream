@@ -145,6 +145,13 @@ class ParamPager:
         self.stats = dict(loads=0, load_bytes=0, bounce_bytes=0, disk_bytes=0, peer_bytes=0, releases=0, pages=0,
                           unpages=0)
         self.peer = None  # trainstream.peer.PeerPool: frozen weights other GPUs hold for this one
+        # CUDA graphs (trainstream.graphs): blocks the pager leaves alone while recorded graphs
+        # run them, the small frozen weights of quantized blocks kept in VRAM for good (norms,
+        # biases: what a recorded graph reads at a fixed address), and a callback for any change
+        # of what is in VRAM
+        self.graphed: Set[int] = set()
+        self._pinned: Set[int] = set()
+        self.on_change = None
         frozen_init = frozen_init if frozen_init is not None else {}
         self._shared_frozen: Dict[int, torch.Tensor] = {}
         self.frozen_shared_bytes = 0
@@ -284,10 +291,45 @@ class ParamPager:
     def _source(self, p, slot) -> torch.Tensor:
         return self.opt.engine.host_param(slot) if slot is not None else self._host_frozen[id(p)]
 
+    # -- CUDA graphs ------------------------------------------------------------------
+    def prepare_graphs(self) -> None:
+        """Before blocks are recorded as CUDA graphs (every block resident: quantized ones
+        near, the rest unpaged): the small frozen weights of quantized blocks stay in VRAM
+        for good, expansions of tensor-core weights are dropped (a recorded backward expands
+        them itself, at addresses of its own) and the hooks leave the blocks alone."""
+        torch.cuda.current_stream(self.device).synchronize()
+        for i in sorted(self.quant_blocks):
+            self.wait(i)
+            for p, slot, nbytes in self._entries[i]:
+                if slot is not None or id(p) in self._pinned:
+                    continue
+                if id(p) in self._quant:
+                    if self._native(p) and p.untyped_storage().nbytes():
+                        torch.cuda.current_stream(self.device).synchronize()
+                        p.untyped_storage().resize_(0)
+                    continue
+                if p.untyped_storage().nbytes() == 0:
+                    p.untyped_storage().resize_(nbytes)
+                p.detach().view(-1).copy_(self._source(p, slot).view(-1).to(self.device, non_blocking=False))
+                self._pinned.add(id(p))
+            self._native_expanded[i] = False
+            self._keep.pop(i, None)
+            self.fresh[i] = False
+        torch.cuda.current_stream(self.device).synchronize()
+        self.graphed = set(range(self.n))
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
+
     # -- moving a block between VRAM and host RAM (between steps) ---------------
     def page(self, i: int, frozen_init: Optional[Dict[int, torch.Tensor]] = None) -> None:
         """Make block i paged: its weights leave VRAM. For a quantized block that
         is already paged: move its packed bytes out of VRAM ("far")."""
+        self._changed()
+        if self._pinned:
+            for p, _, _ in self._entries[i]:
+                self._pinned.discard(id(p))  # loaded and released with the block again
         if i in self.quant_blocks and i in self.paged:
             if i in self.qnear:
                 self.wait(i)
@@ -351,6 +393,7 @@ class ParamPager:
     def unpage(self, i: int) -> None:
         """Make block i resident: load its weights and keep them in VRAM. For a
         quantized block: keep its packed bytes in VRAM ("near")."""
+        self._changed()
         if i in self.quant_blocks:
             if i not in self.qnear:
                 for p, _, _ in self._entries[i]:
@@ -408,7 +451,7 @@ class ParamPager:
             self.opt.engine.wait_issued(slots)  # host copies hold this step's update
         if not self.allocated[i] or expand_native:
             for p, slot, nbytes in entries:
-                if self._resident_trainable(i, slot):
+                if self._resident_trainable(i, slot) or id(p) in self._pinned:
                     continue
                 native = self._native(p)
                 if (not native or expand_native) and p.untyped_storage().nbytes() == 0:
@@ -425,7 +468,7 @@ class ParamPager:
         for k, (p, slot, nbytes) in enumerate(entries):
             qw = self._quant.get(id(p))
             native = qw is not None and getattr(qw, "native", False)
-            if (only_native and not native) or self._resident_trainable(i, slot):
+            if (only_native and not native) or self._resident_trainable(i, slot) or id(p) in self._pinned:
                 continue
             if qw is not None:
                 near = qw.dev_q is not None
@@ -524,7 +567,7 @@ class ParamPager:
             return
         self.wait(i)  # an unconsumed prefetch must land before its memory is reused
         for p, slot, _ in self._entries[i]:
-            if self._resident_trainable(i, slot):
+            if self._resident_trainable(i, slot) or id(p) in self._pinned:
                 continue
             p.untyped_storage().resize_(0)
             qw = self._quant.get(id(p))
@@ -540,6 +583,8 @@ class ParamPager:
     def materialize(self) -> None:
         """Make every block resident (e.g. before unwrap). Quantized weights are
         expanded for good: the model then holds their dequantized values."""
+        self._changed()
+        self.graphed = set()
         for i in sorted(self.quant_blocks):
             for p, _, _ in self._entries[i]:
                 qw = self._quant.get(id(p))
@@ -560,6 +605,7 @@ class ParamPager:
             self.qnear.discard(i)
             self.paged.discard(i)
             self.allocated[i] = True
+        self._pinned.clear()  # (their storage stays: every block is resident from here on)
         self._resort()
         for i in list(self._sorted):
             self.unpage(i)
@@ -572,7 +618,7 @@ class ParamPager:
 
     def _make_pre(self, i: int):
         def hook(module, args):
-            if not self._sorted:
+            if not self._sorted or i in self.graphed:
                 return
             if i in self.paged:
                 self.load(i)
@@ -586,7 +632,7 @@ class ParamPager:
 
     def _make_post(self, i: int):
         def hook(module, args, output):
-            if not self._sorted:
+            if not self._sorted or i in self.graphed:
                 return
             # autocast keeps a low-precision copy of every weight it casts until the
             # autocast region exits, which would quietly hold paged weights in VRAM

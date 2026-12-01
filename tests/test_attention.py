@@ -156,3 +156,27 @@ def test_masked_inputs_keep_pytorchs_order():
         assert all(b._ts_sdpa_order is not None for b in session.attention.blocks)
     finally:
         trainstream.unwrap(model)
+
+
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_hugging_face_gradient_checkpointing_recomputes_with_the_same_backend(reentrant):
+    # Hugging Face runs a checkpointed layer again inside backward, outside the model's forward
+    # and the backend order it set: the layer must re-enter that order, or the recomputation picks
+    # PyTorch's default kernel and torch.utils.checkpoint refuses its differently shaped saved
+    # tensors (cuDNN's RNG state against the memory-efficient kernel's)
+    if "cudnn" not in time_backends(1, 4, 256, 64, torch.bfloat16, DEV):
+        pytest.skip("no cuDNN attention here")
+    base = tiny_llama()
+    losses = {}
+    for gc in (False, True):
+        m = copy.deepcopy(base)
+        if gc:
+            m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        m.train()
+        m, opt = trainstream.wrap(m, torch.optim.AdamW(m.parameters(), lr=1e-3), offload=True, attention="cudnn",
+                                  profile=False)
+        try:
+            losses[gc] = [step(m, opt, x) for x in ids(3)]
+        finally:
+            trainstream.unwrap(m)
+    assert losses[True] == pytest.approx(losses[False], rel=1e-3)

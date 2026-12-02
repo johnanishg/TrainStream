@@ -154,6 +154,10 @@ std::map<std::string, int64_t> transfer_stats(int device);
 std::tuple<EventPtr, std::vector<at::Tensor>> dequantize_async(const at::Tensor& dst, const at::Tensor& q,
                                                                const at::Tensor& absmax, const std::string& kind,
                                                                int64_t block, const EventPtr& after);
+// The same expansion on the current PyTorch stream, from packed bytes already on dst's GPU,
+// with no events or copies: what a CUDA graph can record (trainstream.graphs).
+void dequantize(const at::Tensor& dst, const at::Tensor& q, const at::Tensor& absmax, const std::string& kind,
+                int64_t block);
 
 // Host memory shared by the processes of one machine (see shm.cpp).
 at::Tensor shared_host(const std::string& name, int64_t bytes, bool create, bool pin);

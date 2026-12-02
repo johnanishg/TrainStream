@@ -210,6 +210,53 @@ def test_state_dict_serves_the_dequantized_values():
 
 
 @pytest.mark.parametrize("kind", Q.EXPAND_KINDS)
+def test_state_dict_and_load_once_the_optimizer_is_resident(kind):
+    # once the optimizer runs in VRAM (torch's fused AdamW, no host engine) the adapters of a
+    # quantized block are only in VRAM: state_dict reads them there, load_state_dict writes there
+    # (0.8.2 and earlier raised AttributeError, so PEFT's save_pretrained failed)
+    m = make().to(torch.bfloat16)
+    m, opt = trainstream.wrap(m, torch.optim.AdamW(trainable(m), **HP), quantize=kind, profile=False,
+                              cuda_graphs=False)
+    try:
+        train(m, opt, tokens(4))
+        assert trainstream.wrapper.unwrap_session(m).optimizer.resident
+        sd = m.state_dict()
+        assert torch.equal(sd["blocks.1.up.weight"], m.blocks[1].up.weight)
+        assert torch.equal(sd["blocks.1.fc1.weight"].to(DEV), Q.quantized_of(m.blocks[1].fc1.weight).dequantize(DEV))
+        adapters = {k: v.clone() * 0.5 for k, v in sd.items() if ".down." in k or ".up." in k}
+        m.load_state_dict(adapters, strict=False)
+        assert torch.equal(m.blocks[1].up.weight, adapters["blocks.1.up.weight"])
+        train(m, opt, tokens(2, seed=4))
+        assert torch.isfinite(m.blocks[1].up.weight).all()
+    finally:
+        trainstream.unwrap(m)
+
+
+@pytest.mark.parametrize("kind", Q.EXPAND_KINDS)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("double_quant", [False, True])
+def test_expansion_on_the_current_stream_matches(kind, dtype, double_quant):
+    # _C.dequantize (what CUDA graphs record) writes what the pager's copy-stream kernel writes
+    torch.manual_seed(0)
+    w = (torch.randn(512, 256, device=DEV) * 0.02).to(dtype)
+    qw = Q.make_quantized(w, kind, 64, pin=False, double_quant=double_quant)
+    qw.to_device(DEV)
+    a = torch.empty(512, 256, device=DEV, dtype=dtype)
+    ev, keep = _C.dequantize_async(a.view(-1), qw.dev_q, qw.dev_absmax, kind, 64, _C.record_event(0))
+    ev.wait()
+    s = torch.cuda.Stream()
+    b = torch.full_like(a, float("nan"))
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        _C.dequantize(b.view(-1), qw.dev_q, qw.dev_absmax, kind, 64)
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+    assert torch.equal(a, b)
+    with pytest.raises(RuntimeError, match="dst's GPU"):
+        _C.dequantize(b.view(-1), qw.host_q, qw.host_absmax, kind, 64)
+
+
+@pytest.mark.parametrize("kind", Q.EXPAND_KINDS)
 def test_a_partial_load_keeps_the_quantized_weights(kind):
     # load_state_dict(strict=False) with adapters only (how PEFT loads them): the block hooks
     # expand every weight first, and in bf16 that expansion isn't exactly the stored values,

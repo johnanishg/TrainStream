@@ -101,6 +101,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("transfer_stats", &transfer_stats, py::arg("device") = -1);
   m.def("dequantize_async", &dequantize_async, py::arg("dst"), py::arg("q"), py::arg("absmax"), py::arg("kind"),
         py::arg("block"), py::arg("after") = EventPtr());
+  m.def("dequantize", &dequantize, py::arg("dst"), py::arg("q"), py::arg("absmax"), py::arg("kind"),
+        py::arg("block"));
   m.def("peer_topology", &peer_topology, py::arg("probe_bytes") = 0, nogil());
   m.def("peer_copy_gbps", &peer_copy_gbps, py::arg("src_ptr"), py::arg("src_device"), py::arg("bytes"),
         py::arg("device") = -1, nogil());

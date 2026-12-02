@@ -9,6 +9,25 @@ model, optimizer = trainstream.wrap(model, optimizer)
 
 TrainStream is a C++/CUDA extension for PyTorch. It uses only the C++ standard library, the CUDA runtime and PyTorch's ATen: no DeepSpeed, no bitsandbytes. Updates match `torch.optim.AdamW` (max parameter difference ≈3·10⁻⁷ after 20 steps), and activation and weight paging are bit-exact.
 
+## What's new in 0.8.3
+
+- **NF4 and int8 blocks run as CUDA graphs too** (`cuda_graphs="auto"`, as in 0.8.2 for bf16, FP8 and NVFP4). Their weights are expanded to bf16 before each block runs, on a copy stream beside the compute, into memory the pager allocated each time: a recorded graph needs fixed addresses. While graphs run, those weights now live in two buffers of one block each, which the blocks take turns using, and each block's graph also expands the next block's weights in a branch that runs beside its own kernels, as the copy stream did. Gradients stay bit-identical. Measured on Windows (RTX 5090 Laptop GPU, alternating runs with graphs on and off, 2 December):
+
+| | without graphs | with graphs |
+|---|---|---|
+| Qwen2.5-1.5B LoRA, NF4 base, batch 2 × 1024 (`benchmarks/quality.py`) | 0.250 / 0.250 / 0.250 s | 0.241 / 0.249 / 0.243 s |
+| Qwen2.5-1.5B LoRA, int8 base, batch 2 × 1024 | 0.252 / 0.257 / 0.252 s | 0.244 / 0.244 / 0.251 s |
+| Qwen2.5-14B LoRA, NF4 base, batch 1 × 512 | 0.538 / 0.541 / 0.537 s | 0.533 / 0.550 / 0.544 s |
+
+  The gain is small, unlike NVFP4's in 0.8.2: an NF4 step is not held up by kernel launches. In a traced Qwen2.5-14B step at 512 tokens the bf16 matmuls took about 420 of 540 ms of GPU time, the GPU was idle for 42 ms, and graphs brought that to 14 ms, which at 14B is within the spread of the runs. Peak VRAM is the same as without graphs (16.79 against 16.78 GB at 14B). In the full checks (0.8.2's of 1 December, 0.8.3's of 2 December, which recorded the 14B NF4 run at 512 tokens as graphs) that run went from 0.542 to 0.523 s on Windows and from 0.567 to 0.533 s in WSL, 1.09× and 1.07× bitsandbytes (1.06× in both before); bitsandbytes and Unsloth also ran up to 5 % faster than on 1 December, so part of that is the laptop.
+- **Consecutive graphed blocks share their buffers** (every format). A block fed the previous block's output as it is (a plain decoder stack) reads it where the previous block's graph wrote it, and in backward the previous block reads its output gradient where this block's graph wrote it: no buffer of its own and no copy per call. With NF4 at 14B this took the run's peak VRAM with graphs from 17.00 GB to 16.79 GB. A block fed anything else (an operation between two blocks) keeps a buffer of its own, as before.
+- **Fix: `state_dict()`, `load_state_dict()` and `model.to()` on an NF4 / int8 model once the optimizer runs in VRAM** (found in 0.8.2). After the first steps, when a model that fits switches to the fused AdamW in VRAM, they raised `AttributeError: 'NoneType' object has no attribute 'wait_issued'`, so PEFT's `save_pretrained` failed too. The adapters of quantized blocks are now read and written where that optimizer keeps them, in VRAM.
+- **Fix: recording CUDA graphs could fail, now and then, in a process that had wrapped models before** (both causes are in 0.8.2; 0.8.3's test suite found them in WSL, where one graph test failed in some full runs and passed in others). Two causes, both CUDA calls a recording can't contain, after which the graphs turned off ("recording failed") and the run went on without them:
+  - pinned host memory of an earlier model freed in the middle of a recording (by Python's garbage collector, say): TrainStream's pinned allocator fenced or freed it right away. A block released during a recording now waits until it has ended, and no garbage is collected while graphs record;
+  - an earlier optimizer left attached with updates in flight: its readiness guard sees every tensor operation, and when a tensor in the recording reused one of its parameters' old addresses it waited for that update with a stream synchronize. The guard now does nothing while a graph is being recorded (graphs record only with the optimizer in VRAM, when nothing is in flight).
+
+  A failed recording's reason now also names the step it failed in (the warm-up, or the forward or backward of which block).
+
 ## What's new in 0.8.2
 
 - **Transformer blocks run as CUDA graphs** (`cuda_graphs="auto"`). At small batches TrainStream's Python launched kernels more slowly than the GPU ran them: one training step of Qwen2.5-14B LoRA on an NVFP4 base at 512 tokens is about 10,600 kernels, and in a traced step the GPU stood idle between them for about 105 ms and, never fully busy, ran at a lower clock. Now, once a run has settled with nothing moving during a step (the optimizer in VRAM, every block's weights in VRAM as bf16 or as fp8 / nvfp4 on tensor cores, activations kept), each block's forward and backward are recorded once as two CUDA graphs and replayed from then on: the same kernels on the same memory, so gradients are bit-identical (checked on Qwen2.5-14B: the loss and all 672 LoRA gradients of a step). Measured on Qwen2.5-14B, LoRA r=16, NVFP4 base, batch 1 × 512, RTX 5090 Laptop GPU:
@@ -20,7 +39,7 @@ TrainStream is a C++/CUDA extension for PyTorch. It uses only the C++ standard l
 | WSL, the same two full checks | 0.451 s, 1.26× bitsandbytes | 0.360 s, 1.66× bitsandbytes |
 | Qwen2.5-1.5B LoRA, batch 2 × 1024 (`benchmarks/quality.py`, Windows, 0.8.1's and 0.8.2's quality runs of 30 November): NVFP4 / FP8 / bf16 | 0.259 / 0.235 / 0.294 s | 0.206 / 0.210 / 0.283 s |
 
-  In 0.8.2's full check every rival ran 5–15 % slower than in 0.8.1's (bitsandbytes 0.570 → 0.599 s in WSL), so the step times understate the change; the ratios against bitsandbytes don't. Peak VRAM did not change (16.79 against 16.78 GB): the graphs keep one step's activations (1.26 GiB here) in a memory pool of their own, as the eager step held them. Where graphs do not engage, nothing changes: NF4 and int8 bases (their weights are expanded block by block on a copy stream beside the compute; inside a graph that expansion would run in line and cost more than graphs save), blocks streamed from RAM, activations paged or recomputed (in the benchmarks: 2,048 tokens, packed documents, the 12 GB cap), the host optimizer, data parallel. A forward whose inputs differ from the recorded ones, without gradients, in eval mode, under activation checkpointing, or before the previous forward's backward has run, runs eagerly as before. `memory_report()["graphs"]` says what happened and why; `cuda_graphs=False` turns it off.
+  In 0.8.2's full check every rival ran 5–15 % slower than in 0.8.1's (bitsandbytes 0.570 → 0.599 s in WSL), so the step times understate the change; the ratios against bitsandbytes don't. Peak VRAM did not change (16.79 against 16.78 GB): the graphs keep one step's activations (1.26 GiB here) in a memory pool of their own, as the eager step held them. Where graphs do not engage, nothing changes: NF4 and int8 bases (their weights are expanded block by block on a copy stream beside the compute; inside a graph that expansion would run in line and cost more than graphs save; 0.8.3 runs it beside each graph instead), blocks streamed from RAM, activations paged or recomputed (in the benchmarks: 2,048 tokens, packed documents, the 12 GB cap), the host optimizer, data parallel. A forward whose inputs differ from the recorded ones, without gradients, in eval mode, under activation checkpointing, or before the previous forward's backward has run, runs eagerly as before. `memory_report()["graphs"]` says what happened and why; `cuda_graphs=False` turns it off.
 - **Fix: Hugging Face gradient checkpointing with `attention="auto"`** (since 0.5). A layer that `gradient_checkpointing_enable()` runs again in backward ran outside the attention-backend order its forward used, so it could pick PyTorch's default kernel instead (on an RTX 50-series GPU, where cuDNN's attention is chosen, it did), and `torch.utils.checkpoint` stopped training with a `CheckpointError` about mismatched saved tensors. Blocks recomputed inside backward now re-enter their forward's order.
 
 ## What's new in 0.8.1
@@ -155,40 +174,40 @@ Measured in the full check of 11 November 2026 on an RTX 5090 Laptop GPU (24 GB)
 
 ## Against other libraries (same laptop: WSL2 with a 49 GB VM, then Windows 11 with 64 GB)
 
-> TrainStream 0.8.2: performance from the full check of 1 December 2026, tests and quality from those of 30 November and 1 December. Each engine runs in a fresh process, 10 steps after its warm-up (TrainStream: after it has finished tuning itself, and recording its CUDA graphs where it does), and its step time is the median of those. Where two compared engines were within 10 %, both ran 3 times and the median run counts; a win counts only when the gap is wider than the runs' spread. Every engine listed finished all its steps. Between full checks the laptop's speed moves by 5–15 % for every engine alike (in this one every rival ran 5–15 % slower than in 0.8.1's), so compare engines within a table, and read smaller differences as noise.
+> TrainStream 0.8.3: tests, performance and quality from the full check of 2 December 2026 (512 tests on Windows and in WSL with pip and with uv, all passed). Each engine runs in a fresh process, 10 steps after its warm-up (TrainStream: after it has finished tuning itself, and recording its CUDA graphs where it does), and its step time is the median of those. Where two compared engines were within 10 %, both ran 3 times and the median run counts; a win counts only when the gap is wider than the runs' spread. Every engine listed finished all its steps. Between full checks the laptop's speed moves by 5–15 % for every engine alike, so compare engines within a table, and read smaller differences as noise.
 
 **LoRA r=16, Qwen2.5-14B, batch 1 × 512 (WSL2)**
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base (FP4 tensor cores, CUDA graphs) | 0.360 s | 16.8 GB | fastest |
-| TrainStream, NF4 base | 0.567 s (3 runs: 0.553–0.574) | 16.8 GB | 1.58× |
-| bitsandbytes QLoRA (NF4) + PEFT | 0.599 s (3 runs: 0.596–0.608) | 17.4 GB | 1.66× |
-| Unsloth (4-bit) | 0.767 s | 11.5 GB | 2.13× |
-| bitsandbytes QLoRA + gradient checkpointing | 0.864 s | 12.7 GB | 2.40× |
-| bitsandbytes QLoRA + Liger kernels | 0.873 s | 12.0 GB | 2.43× |
-| TrainStream (auto: exact bf16 base, 17 of 48 layers streamed) | 0.948 s | 21.5 GB | 2.63× |
+| TrainStream, NVFP4 base (FP4 tensor cores, CUDA graphs) | 0.355 s | 16.8 GB | fastest |
+| TrainStream, NF4 base (CUDA graphs) | 0.533 s (3 runs: 0.525–0.539) | 16.8 GB | 1.50× |
+| bitsandbytes QLoRA (NF4) + PEFT | 0.572 s (3 runs: 0.571–0.574) | 17.4 GB | 1.61× |
+| Unsloth (4-bit) | 0.735 s | 11.5 GB | 2.07× |
+| bitsandbytes QLoRA + gradient checkpointing | 0.829 s | 12.7 GB | 2.33× |
+| bitsandbytes QLoRA + Liger kernels | 0.829 s | 12.0 GB | 2.33× |
+| TrainStream (auto: exact bf16 base, 18 of 48 layers streamed) | 0.901 s | 20.9 GB | 2.54× |
 
 **LoRA r=16, Qwen2.5-14B, batch 1 × 2048 (WSL2)**
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base | 1.49 s | 21.2 GB | fastest |
-| TrainStream, NF4 base | 2.40 s | 19.3 GB | 1.61× |
-| Unsloth (4-bit) | 2.73 s | 11.7 GB | 1.83× |
-| bitsandbytes QLoRA + Liger kernels | 2.90 s | 13.0 GB | 1.95× |
-| bitsandbytes QLoRA + gradient checkpointing | 3.02 s | 16.3 GB | 2.02× |
-| TrainStream (auto) | 3.12 s | 23.1 GB | 2.10× |
+| TrainStream, NVFP4 base | 1.44 s | 21.2 GB | fastest |
+| TrainStream, NF4 base | 2.04 s | 19.0 GB | 1.42× |
+| Unsloth (4-bit) | 2.49 s | 11.7 GB | 1.74× |
+| bitsandbytes QLoRA + Liger kernels | 2.66 s | 13.0 GB | 1.86× |
+| bitsandbytes QLoRA + gradient checkpointing | 2.90 s | 16.3 GB | 2.02× |
+| TrainStream (auto) | 3.08 s | 23.1 GB | 2.15× |
 
 **LoRA r=16, Qwen2.5-14B, batch 1 × 512, every engine held to 12 GB of VRAM (WSL2)**
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base | 0.575 s | 11.8 GB | fastest |
-| TrainStream, NF4 base | 0.702 s (3 runs: 0.682–0.769) | 11.5 GB | 1.22× |
-| Unsloth (4-bit) | 0.767 s (3 runs: 0.765–0.771) | 11.4 GB | 1.33× |
-| bitsandbytes QLoRA + Liger kernels | 0.862 s | 12.0 GB | 1.50× |
-| TrainStream (auto) | 2.08 s | 11.8 GB | 3.61× |
+| TrainStream, NVFP4 base | 0.567 s | 11.8 GB | fastest |
+| TrainStream, NF4 base | 0.659 s (3 runs: 0.659–0.676) | 11.8 GB | 1.16× |
+| Unsloth (4-bit) | 0.739 s (3 runs: 0.738–0.742) | 11.4 GB | 1.30× |
+| bitsandbytes QLoRA + Liger kernels | 0.839 s | 12.0 GB | 1.48× |
+| TrainStream (auto) | 1.95 s | 11.8 GB | 3.44× |
 
 bitsandbytes QLoRA, with or without gradient checkpointing, ran out of memory under the 12 GB cap in earlier runs, so the full check leaves it out.
 
@@ -196,11 +215,11 @@ bitsandbytes QLoRA, with or without gradient checkpointing, ran out of memory un
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream, NVFP4 base | 3.98 s | 19.9 GB | fastest |
-| TrainStream, NF4 base | 5.76 s | 19.8 GB | 1.45× |
-| bitsandbytes QLoRA + Liger kernels | 6.40 s | 14.4 GB | 1.61× |
-| bitsandbytes QLoRA + gradient checkpointing | 7.06 s | 21.0 GB | 1.77× |
-| TrainStream (auto) | 7.26 s | 21.3 GB | 1.82× |
+| TrainStream, NVFP4 base | 3.81 s | 19.9 GB | fastest |
+| TrainStream, NF4 base | 5.50 s | 19.8 GB | 1.44× |
+| bitsandbytes QLoRA + Liger kernels | 6.15 s | 14.4 GB | 1.61× |
+| bitsandbytes QLoRA + gradient checkpointing | 6.84 s | 21.0 GB | 1.80× |
+| TrainStream (auto) | 7.03 s | 21.3 GB | 1.84× |
 
 Unsloth isn't compared here: it patches attention itself, so the harness can't check that attention stays inside each packed document.
 
@@ -208,61 +227,61 @@ Unsloth isn't compared here: it patches attention itself, so the harness can't c
 
 | Engine | Step time | Peak VRAM | Against the fastest |
 |---|---|---|---|
-| TrainStream (auto) | 1.13 s | 18.8 GB | fastest |
-| Stock PyTorch | 1.63 s | 32.4 GB | 1.45× (spills past VRAM) |
-| DeepSpeed ZeRO-2, optimizer offload | 1.81 s | 13.3 GB | 1.61× |
+| TrainStream (auto) | 1.04 s (3 runs: 1.028–1.037) | 18.8 GB | fastest |
+| Stock PyTorch | 1.63 s | 32.4 GB | 1.57× (spills past VRAM) |
+| DeepSpeed ZeRO-2, optimizer offload | 1.65 s | 13.3 GB | 1.59× |
 
 **The same on Windows 11 (64 GB RAM; Unsloth, Liger and DeepSpeed aren't installed there)**
 
 | Engine | LoRA 14B, 1 × 512 | LoRA 14B, 1 × 2048 | 14B, 12 GB VRAM | 14B, packed | Full fine-tune 1.5B |
 |---|---|---|---|---|---|
-| TrainStream, NVFP4 base | **0.356 s** | **1.48 s** | **0.560 s** | **3.80 s** | — |
-| TrainStream, NF4 base | 0.542 s | 2.18 s | 0.642 s | 5.87 s | — |
-| TrainStream (auto) | 1.02 s | 3.08 s | 1.50 s | 6.98 s | **1.08 s** |
-| bitsandbytes QLoRA (NF4) + PEFT | 0.572 s | spills past VRAM | out of memory | left out (hit the time limit in an earlier run) | — |
-| bitsandbytes QLoRA + gradient checkpointing | 0.877 s | 3.13 s | out of memory | 6.99 s | — |
-| Stock PyTorch | spills past VRAM | spills past VRAM | — | — | 2.40 s (spills) |
+| TrainStream, NVFP4 base | **0.346 s** | **1.40 s** | **0.562 s** | **3.72 s** | — |
+| TrainStream, NF4 base | 0.523 s | 2.05 s | 0.646 s | 5.40 s | — |
+| TrainStream (auto) | 0.888 s | 2.84 s | 1.49 s | 6.76 s | **1.06 s** |
+| bitsandbytes QLoRA (NF4) + PEFT | 0.569 s | spills past VRAM | out of memory | left out (hit the time limit in an earlier run) | — |
+| bitsandbytes QLoRA + gradient checkpointing | 0.818 s | 2.97 s | out of memory | 6.66 s | — |
+| Stock PyTorch | spills past VRAM | spills past VRAM | — | — | 1.55 s (spills) |
 
-- With an NVFP4 base TrainStream had the fastest step in every 14B scenario, in WSL and on Windows. At 512 tokens its blocks now run as CUDA graphs: 1.66× bitsandbytes in WSL and 1.61× on Windows (1.26× and 1.24× in 0.8.1's check). NVFP4 costs quality (see the perplexity table below).
-- With an NF4 base, the format bitsandbytes and Unsloth use, TrainStream was ahead of every rival in every scenario. Held to 12 GB of VRAM its median run was 1.09× Unsloth's (0.702 s against 0.767 s), though the slowest of its three runs (0.769 s) was level with Unsloth's (in 0.8.1's check Unsloth was 1.08× faster). At 512 tokens its lead over bitsandbytes is small (1.06× in WSL and on Windows): NF4 blocks don't run as graphs.
+- With an NVFP4 base TrainStream had the fastest step in every 14B scenario, in WSL and on Windows. At 512 tokens its blocks run as CUDA graphs: 1.61× bitsandbytes in WSL and 1.65× on Windows (1.66× and 1.61× in 0.8.2's check, 1.26× and 1.24× in 0.8.1's, before graphs). NVFP4 costs quality (see the perplexity table below).
+- With an NF4 base, the format bitsandbytes and Unsloth use, TrainStream was ahead of every rival in every scenario. Held to 12 GB of VRAM it was 1.12× faster than Unsloth (0.659 s against 0.739 s), and all three of its runs were faster than all three of Unsloth's (in 0.8.2's check the slowest of its runs was level with Unsloth's; in 0.8.1's Unsloth was 1.08× faster). At 512 tokens its lead over bitsandbytes is small (1.07× in WSL, 1.09× on Windows), with its blocks now running as graphs: an NF4 step is mostly bf16 matmuls (see "What's new in 0.8.3").
 - When it has room, TrainStream holds more in VRAM than Unsloth (16.8 GB against 11.5 GB at 512 tokens) because it plans up to a VRAM target; held to 12 GB it fits like Unsloth does.
 - `"auto"` with 49–64 GB of RAM keeps the 14B base exact in bf16 and streams 17–23 of its 48 layers from RAM (35–36 under the 12 GB cap). That is slower than the 4-bit engines and changes no weight.
-- The full fine-tune: TrainStream keeps its activations in VRAM and stays at 18.8 GB, 1.45× faster than stock PyTorch in WSL. Stock PyTorch peaks at 32.4 GB, more than the GPU's 24 GB, so its step time depends on how the driver spills into system RAM (2.40 s on Windows in this run, 1.45 s in 0.8.1's).
+- The full fine-tune: TrainStream keeps its activations in VRAM and stays at 18.8 GB, 1.57× faster than stock PyTorch in WSL and 1.46× on Windows. Stock PyTorch peaks at 32.4 GB, more than the GPU's 24 GB, so its step time depends on how the driver spills into system RAM (on Windows 1.55 s in this run, 2.40 s in 0.8.2's).
 - Stock PyTorch and DeepSpeed in the 14B scenarios, and bitsandbytes without checkpointing at 2,048 tokens, don't fit in 24 GB of VRAM: in earlier runs the driver spilled into system RAM at 46–371 s per step, so the full check leaves them out.
-- Between the two environments every engine was within 10 % of its time in the other, except `"auto"` under the 12 GB cap, 1.39× slower in WSL (2.08 s against 1.50 s), and stock PyTorch's full fine-tune, which spills.
+- Between the two environments every engine was within 10 % of its time in the other, except `"auto"` under the 12 GB cap, 1.31× slower in WSL (1.95 s against 1.49 s).
 
 **Perplexity against bf16** (`benchmarks/quality.py`, held-out Python standard-library source; lower is better)
 
 | Format | Qwen2.5-14B | after 20 LoRA steps | Qwen2.5-1.5B | after 40 LoRA steps |
 |---|---|---|---|---|
-| int8 | −0.00 % | +0.07 % | +0.02 % | +0.02 % |
-| FP8 (tensor cores) | +0.89 % | +0.80 % | +1.70 % | +1.40 % |
-| NF4 | +3.10 % | +2.86 % | +5.94 % | +5.00 % |
-| NF4, `keep_precise="auto"` | +2.89 % | +2.69 % | +5.27 % | +4.29 % |
-| NF4, `error_rank=16` (LoftQ) | +3.06 % | +2.81 % | +5.76 % | +4.09 % |
-| NF4, `double_quant=True` | +2.79 % | +2.65 % | +5.96 % | +4.95 % |
-| NVFP4, weights only (bf16 matmuls) | +2.63 % | +2.30 % | +5.42 % | +5.02 % |
-| NVFP4 (tensor cores) | +5.19 % | +4.54 % | +10.86 % | +10.17 % |
-| NVFP4 with `outliers=0.01` | +4.78 % | +4.28 % | +8.99 % | +8.88 % |
-| NVFP4, `error_rank=16` (LoftQ) | +5.14 % | +4.78 % | +10.85 % | +8.68 % |
-| NVFP4, `nvfp4_backward=True` | +5.19 % | +5.02 % | +10.86 % | +10.08 % |
+| int8 | −0.00 % | +0.02 % | +0.02 % | +0.04 % |
+| FP8 (tensor cores) | +0.89 % | +0.78 % | +1.70 % | +1.47 % |
+| NF4 | +3.10 % | +2.84 % | +5.94 % | +5.03 % |
+| NF4, `keep_precise="auto"` | +2.89 % | +2.63 % | +5.27 % | +4.34 % |
+| NF4, `error_rank=16` (LoftQ) | +3.06 % | +2.75 % | +5.76 % | +4.11 % |
+| NF4, `double_quant=True` | +2.79 % | +2.60 % | +5.96 % | +5.02 % |
+| NVFP4, weights only (bf16 matmuls) | +2.63 % | +2.28 % | +5.42 % | +5.09 % |
+| NVFP4 (tensor cores) | +5.19 % | +4.86 % | +10.86 % | +10.13 % |
+| NVFP4 with `outliers=0.01` | +4.78 % | +4.26 % | +8.99 % | +8.94 % |
+| NVFP4, `error_rank=16` (LoftQ) | +5.14 % | +4.64 % | +10.85 % | +8.79 % |
+| NVFP4, `nvfp4_backward=True` | +5.19 % | +4.91 % | +10.86 % | +10.28 % |
 
 The LoRA steps above use learning rate 2e-4. PiSSA needs a lower one, so it was measured at 2e-5, together with the formats it is compared with:
 
 | Format, LoRA at 2e-5 | Qwen2.5-14B | after 20 LoRA steps | Qwen2.5-1.5B | after 40 LoRA steps |
 |---|---|---|---|---|
-| NF4 | +3.10 % | +3.10 % | +5.94 % | +5.69 % |
-| NF4, `lora_init="pissa"` | +2.96 % | +1.95 % | +5.47 % | +4.57 % |
-| NVFP4 (tensor cores) | +5.19 % | +5.02 % | +10.86 % | +10.62 % |
-| NVFP4, `lora_init="pissa"` | +5.27 % | +4.46 % | +10.20 % | +8.72 % |
+| NF4 | +3.10 % | +3.01 % | +5.94 % | +5.69 % |
+| NF4, `lora_init="pissa"` | +2.96 % | +1.95 % | +5.47 % | +4.60 % |
+| NVFP4 (tensor cores) | +5.19 % | +4.95 % | +10.86 % | +10.48 % |
+| NVFP4, `lora_init="pissa"` | +5.27 % | +4.24 % | +10.20 % | +8.92 % |
 
-bf16 itself: 2.300 (14B) and 3.251 (1.5B) on 16 and 64 windows of 1,024 tokens. NVFP4's 4-bit weights alone cost less than NF4; its extra loss comes from quantizing the activations. On 1.5B the short fine-tune at 2e-4 raised bf16's own held-out perplexity (3.251 → 3.306), so compare the formats with each other there. The columns before fine-tuning repeat exactly from run to run. The ones after it don't, since training on the GPU isn't bit-exact: across the saved runs the NF4 formats moved by up to 0.2 points and the NVFP4 formats by up to about 1 point, so differences that small there are noise. In this check PiSSA's gain at 2e-5 was larger than that variation for NF4 on both models and for NVFP4 on 1.5B; for NVFP4 on 14B (+4.46 % against +5.02 %) it was within it (it was 1.20 points in 0.8.0's).
+bf16 itself: 2.300 (14B) and 3.251 (1.5B) on 16 and 64 windows of 1,024 tokens. NVFP4's 4-bit weights alone cost less than NF4; its extra loss comes from quantizing the activations. On 1.5B the short fine-tune at 2e-4 raised bf16's own held-out perplexity (3.251 → 3.304), so compare the formats with each other there. The columns before fine-tuning repeat exactly from run to run. The ones after it don't, since training on the GPU isn't bit-exact: across the saved runs the NF4 formats moved by up to 0.2 points and the NVFP4 formats by up to about 1 point, so differences that small there are noise. In this check PiSSA's gain at 2e-5 was larger than that variation for NF4 on both models and for NVFP4 on 1.5B; for NVFP4 on 14B (+4.24 % against +4.95 %) it was within it (it was 1.20 points in 0.8.0's).
 
 Each engine runs in a fresh process with the same model, random-token data (the packed scenario: random documents of 64–2,048 tokens), LoRA settings (r=16, all projections), learning rate and loop. Each computes its loss its own recommended way: TrainStream in chunks from the hidden states, Liger with its fused linear cross-entropy, Unsloth with its own, the others through the model. Re-run with `benchmarks/compare.py` and `benchmarks/quality.py`.
 
 ## Results (RTX 5090 Laptop GPU 24 GB, 64 GB RAM)
 
-Measured with TrainStream 0.1–0.4, when each feature arrived: these rows show what fits and how, not today's speed (the comparison above is 0.8.2).
+Measured with TrainStream 0.1–0.4, when each feature arrived: these rows show what fits and how, not today's speed (the comparison above is 0.8.3).
 
 | Workload | Stock PyTorch | TrainStream |
 |---|---|---|
@@ -284,7 +303,7 @@ Offloading costs throughput when a model already fits, which is why `offload="au
 - The CUDA toolkit matching PyTorch's CUDA major version, and a C++ compiler (Visual Studio 2022+ Build Tools with "Desktop development with C++" on Windows, GCC 11+ on Linux)
 - Optional, for the Hugging Face integration: `transformers`, `accelerate`, and `peft` for LoRA (all three come with `trainstream[hf]`)
 
-Tested on an RTX 5090 Laptop GPU with Windows 11 (PyTorch 2.14.1, CUDA 13.4, MSVC, Python 3.14), where all 487 tests pass with no warnings, and Ubuntu 24.04 under WSL2 (PyTorch 2.14.1, CUDA 13.3, GCC 13.3, Python 3.12), where all 487 pass as well (with bitsandbytes 0.50.2 installed for the NF4 comparison), both from a wheel installed with pip and with uv. Installs were checked with pip and with uv 0.13 (`uv pip install`, `uv sync` in a project, and building from the sdist) on both. Native Linux and other GPUs are untested.
+Tested on an RTX 5090 Laptop GPU with Windows 11 (PyTorch 2.14.1, CUDA 13.4, MSVC, Python 3.14), where all 512 tests pass with no warnings, and Ubuntu 24.04 under WSL2 (PyTorch 2.14.1, CUDA 13.3, GCC 13.3, Python 3.12), where all 512 pass as well (with bitsandbytes 0.50.2 installed for the NF4 comparison), both from a wheel installed with pip and with uv. Installs were checked with pip and with uv 0.13 (`uv pip install`, `uv sync` in a project, and building from the sdist) on both. Native Linux and other GPUs are untested.
 
 ## Install
 
@@ -488,7 +507,7 @@ model._trainstream_session.adapting   # True while it is still tuning itself
 | `moe_capacity` | `None`, integer ≥ 1 | `None` | with `moe_paging`: at most this many experts are copied in per MoE layer and pass. Beyond it the most-used ones are copied, and tokens routed to any other expert that is not in VRAM are re-routed: the router's top-k runs again over the allowed experts and its weights are renormalized as the router does. **This changes what the model computes**, in exchange for a bound on PCIe traffic; needs Hugging Face's top-k router next to the experts. `None`: no limit, the model's own routing always |
 | `host_arena` | `"auto"`, `False`, `None`, bytes | `"auto"` | page-locked host memory reserved up front, from which paged activations, staging and other pinned buffers are carved; `"auto"`: when the run streams anything, reserve one slab now and grow on demand within the page-lock budget; bytes: reserve that much now and cap growth there |
 | `peer` | `"auto"`, `False`, `None`, bytes | `"auto"` | data parallel on one machine: pool the frozen blocks every rank streams in the GPUs' VRAM and copy them GPU to GPU (needs peer access between the GPUs and CUDA IPC; set up collectively at step 10); `"auto"`: when peer copies reach 0.9× the host link, each GPU gives half the headroom under the memory plan's target; bytes: that much per GPU. While active, `unwrap()` is collective |
-| `cuda_graphs` | `"auto"`, `True`, `False`, `None` | `"auto"` | run each block's forward and backward as two recorded CUDA graphs instead of launching their kernels one by one from Python. At small batches the host launches kernels more slowly than the GPU runs them; replayed graphs keep the GPU busy (and at a higher clock). The same kernels on the same memory: gradients are bit-identical. `"auto"`: recorded between two steps once TrainStream runs with nothing moving during a step (optimizer in VRAM, every block's weights in VRAM as bf16 or as fp8 / nvfp4 on tensor cores, activations kept, one process) and the blocks' inputs have had the same shapes for two steps. Anything else runs eagerly as before: no gradients, eval mode, other input shapes (recorded again once they hold, up to 4 recordings), two forwards before a backward, activation checkpointing, switched adapters (the full list is in `trainstream.graphs`). The graphs hold one step's activations in a memory pool of their own. A training forward through graphed blocks leaves a Hugging Face KV cache empty (training never reads it). `True`: the same, plus a warning when the run doesn't qualify; `False` / `None`: never |
+| `cuda_graphs` | `"auto"`, `True`, `False`, `None` | `"auto"` | run each block's forward and backward as two recorded CUDA graphs instead of launching their kernels one by one from Python. At small batches the host launches kernels more slowly than the GPU runs them; replayed graphs keep the GPU busy (and at a higher clock). The same kernels on the same memory: gradients are bit-identical. `"auto"`: recorded between two steps once TrainStream runs with nothing moving during a step (optimizer in VRAM, every block's weights in VRAM as bf16, as fp8 / nvfp4 on tensor cores or as NF4 / int8 packed bytes, activations kept, one process) and the blocks' inputs have had the same shapes for two steps. Anything else runs eagerly as before: no gradients, eval mode, other input shapes (recorded again once they hold, up to 4 recordings), two forwards before a backward, activation checkpointing, switched adapters (the full list is in `trainstream.graphs`). The graphs hold one step's activations in a memory pool of their own. NF4 / int8 weights (expanded to bf16 before their matmuls) go into two buffers of one block each, which the blocks take turns using; each block's graph also expands the next block's weights, beside its own work (since 0.8.3). A training forward through graphed blocks leaves a Hugging Face KV cache empty (training never reads it). `True`: the same, plus a warning when the run doesn't qualify; `False` / `None`: never |
 | `moment_dtype` | `"auto"`, `"float32"`, `"bfloat16"`, `"bf16"`, `torch.bfloat16`, `"int8"` | `"auto"` | fp32 unless that wouldn't fit in RAM, then bf16 (stochastic rounding), then 8-bit with the host optimizer; `"int8"`: one byte per moment value (see `OffloadAdamW`), a quarter of fp32's RAM |
 | `device` | `None`, `"cuda"`, `"cuda:N"`, `torch.device` | `None` | target GPU when the model is on the CPU |
 | `blocks` | `None`, list of layer modules | `None` | the repeated layer stack; auto-detected |
@@ -674,7 +693,7 @@ Methods and attributes:
 | `trainstream.read_checkpoint(path, keys=None)` | `keys`: which tensors to read (`None`: all; `[]`: none) | `{"manifest": dict, "tensors": {key: flat CPU tensor}}`; keys are `"slot/<n>/<part>"` (`master`, `exp_avg`, `exp_avg_sq`, `m_scale`, `v_scale`, `param_stage`, `param`, `step`) and `"steps"` |
 | `trainstream.pissa_to_lora(model, save_directory=None, adapter_name=None)` | see `quantize_model` above | the trained adapters as a LoRA for the original base weights |
 
-`memory_report()` keys added in 0.8: `"guard"` (`enabled`, `skipped_steps`, `kernel_flags`: which fused kernels saw a NaN / Inf since the last skipped step); `"disk"` when weights are on disk (`backend`: `"iocp"`, `"io_uring"` or `"threads"`, `lookahead`, `frozen_bytes`, `bytes_read`, `staged_bytes`, `stage_hits`, `copied_bytes`, `stream_wait_ms`, `slots`, `slot_bytes`, `ops`, `busy_ms`); in `"params"`, `disk_bytes` (bytes copied from disk staging); in `"activations"`, `"chunked"` (`tensors` fetched in pieces, `pieces`, `overlapped`: LoRA weight gradients that started while their input was still arriving); in `"experts"`, `experts_used`, `experts_copied`, `bytes_copied`, `cache_budget`, `cache_bytes`, `cache_hits`, `cache_misses`, `cache_evictions`, `prefetch_issued`, `prefetch_hits`, `prefetch_stopped_stacks`, `capacity`, `rerouted_layers`, `rerouted_tokens`; in `"optimizer"`, `nan_guard`, `skipped_steps`, `fp8_gradients`, `distributed_backend`, `ring`; `"mlp_front"` when gated MLPs can drop their gate / up outputs (`mode`, `engaged`: whether `"auto"` has switched on, `recomputed`: fronts run without keeping them, `kernel`: of those, computed by the fused FP4 kernel, `bytes_not_kept`, `fused_gemm`, `kernel_available`). Added in 0.8.1: `"embedding"` when the input embedding is kept in host RAM (`host_bytes`, `rows`). Added in 0.8.2: `"graphs"` unless `cuda_graphs=False` (`mode`; `state`: `"not started"`, `"watching"` (about to record), `"captured"` or `"off"`; `reason` it is off; `blocks`; `captures`: recordings so far; `capture_s`: seconds they took; `pool_bytes`: VRAM the recorded graphs hold for one step's activations; `replays`: block forwards run as graphs; `eager`: block calls that ran eagerly, counted by reason).
+`memory_report()` keys added in 0.8: `"guard"` (`enabled`, `skipped_steps`, `kernel_flags`: which fused kernels saw a NaN / Inf since the last skipped step); `"disk"` when weights are on disk (`backend`: `"iocp"`, `"io_uring"` or `"threads"`, `lookahead`, `frozen_bytes`, `bytes_read`, `staged_bytes`, `stage_hits`, `copied_bytes`, `stream_wait_ms`, `slots`, `slot_bytes`, `ops`, `busy_ms`); in `"params"`, `disk_bytes` (bytes copied from disk staging); in `"activations"`, `"chunked"` (`tensors` fetched in pieces, `pieces`, `overlapped`: LoRA weight gradients that started while their input was still arriving); in `"experts"`, `experts_used`, `experts_copied`, `bytes_copied`, `cache_budget`, `cache_bytes`, `cache_hits`, `cache_misses`, `cache_evictions`, `prefetch_issued`, `prefetch_hits`, `prefetch_stopped_stacks`, `capacity`, `rerouted_layers`, `rerouted_tokens`; in `"optimizer"`, `nan_guard`, `skipped_steps`, `fp8_gradients`, `distributed_backend`, `ring`; `"mlp_front"` when gated MLPs can drop their gate / up outputs (`mode`, `engaged`: whether `"auto"` has switched on, `recomputed`: fronts run without keeping them, `kernel`: of those, computed by the fused FP4 kernel, `bytes_not_kept`, `fused_gemm`, `kernel_available`). Added in 0.8.1: `"embedding"` when the input embedding is kept in host RAM (`host_bytes`, `rows`). Added in 0.8.2: `"graphs"` unless `cuda_graphs=False` (`mode`; `state`: `"not started"`, `"watching"` (about to record), `"captured"` or `"off"`; `reason` it is off; `blocks`; `captures`: recordings so far; `capture_s`: seconds they took; `pool_bytes`: VRAM the recorded graphs hold for one step's activations; `replays`: block forwards run as graphs; `eager`: block calls that ran eagerly, counted by reason). Added in 0.8.3: in `"graphs"`, `buffer_bytes` (VRAM of the two buffers NF4 / int8 weights are expanded into while graphs run; 0 without such weights).
 
 The session behind a wrapped model is `model._trainstream_session` (`trainstream.TrainStreamSession`):
 - `.adapting`: `True` while it is still tuning itself. Meanwhile it may reset PyTorch's peak-memory counter (`torch.cuda.reset_peak_memory_stats`) to measure single steps; once it is `False`, the counter is left alone

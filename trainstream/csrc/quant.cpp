@@ -169,9 +169,11 @@ std::tuple<EventPtr, std::vector<at::Tensor>> dequantize_blockscaled_async(const
   return {done, keep};
 }
 
-std::tuple<EventPtr, std::vector<at::Tensor>> dequantize_async(const at::Tensor& dst, const at::Tensor& q,
-                                                               const at::Tensor& absmax, const std::string& kind,
-                                                               int64_t block, const EventPtr& after) {
+namespace {
+
+// Checks dst / q / absmax of a blockwise (nf4 / int8) expansion; true for double-quantized scales.
+bool check_blockwise(const at::Tensor& dst, const at::Tensor& q, const at::Tensor& absmax, const std::string& kind,
+                     int64_t block) {
   TORCH_CHECK(kind == "nf4" || kind == "int8", "dequantize: kind must be 'nf4' or 'int8', got '", kind, "'");
   TORCH_CHECK(dst.is_cuda() && dst.is_contiguous(), "dequantize: dst must be a contiguous CUDA tensor");
   TORCH_CHECK(block > 0 && block % 2 == 0, "dequantize: block size must be a positive even number");
@@ -187,7 +189,43 @@ std::tuple<EventPtr, std::vector<at::Tensor>> dequantize_async(const at::Tensor&
   const int64_t nblocks = (n + block - 1) / block, coded = (nblocks + 3) / 4 * 4;
   TORCH_CHECK(dqs ? absmax.numel() >= coded + (nblocks + 255) / 256 * 4 : absmax.numel() >= nblocks,
               "dequantize: too few block scales");
+  return dqs;
+}
 
+// The expansion kernel itself, on `stream`; dq / ds already on dst's GPU.
+void launch_blockwise(const at::Tensor& dst, const at::Tensor& dq, const at::Tensor& ds, bool nf4, bool dqs,
+                      int64_t block, int sm_count, cudaStream_t stream) {
+  const int64_t n = dst.numel();
+  const int64_t nblocks = (n + block - 1) / block, coded = (nblocks + 3) / 4 * 4;
+  const auto qk = nf4 ? kernels::QKind::kNF4 : kernels::QKind::kInt8;
+  if (dqs) {
+    const uint8_t* base = ds.data_ptr<uint8_t>();
+    TS_CUDA_CHECK(kernels::dequantize_dq(qk, out_dtype(dst.scalar_type()), dq.data_ptr(), base,
+                                        reinterpret_cast<const float*>(base + coded), dst.data_ptr(), n,
+                                        static_cast<int>(block), sm_count, stream));
+  } else {
+    TS_CUDA_CHECK(kernels::dequantize(qk, out_dtype(dst.scalar_type()), dq.data_ptr(), ds.data_ptr<float>(),
+                                      dst.data_ptr(), n, static_cast<int>(block), sm_count, stream));
+  }
+}
+
+}  // namespace
+
+void dequantize(const at::Tensor& dst, const at::Tensor& q, const at::Tensor& absmax, const std::string& kind,
+                int64_t block) {
+  const bool dqs = check_blockwise(dst, q, absmax, kind, block);
+  TORCH_CHECK(q.is_cuda() && q.get_device() == dst.get_device(),
+              "dequantize: q and absmax must be on dst's GPU (dequantize_async copies host bytes over)");
+  const int dev = dst.get_device();
+  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
+  launch_blockwise(dst, q, absmax, kind == "nf4", dqs, block, runtime(dev).sm_count, compute_stream(dev));
+}
+
+std::tuple<EventPtr, std::vector<at::Tensor>> dequantize_async(const at::Tensor& dst, const at::Tensor& q,
+                                                               const at::Tensor& absmax, const std::string& kind,
+                                                               int64_t block, const EventPtr& after) {
+  const bool dqs = check_blockwise(dst, q, absmax, kind, block);
+  const bool nf4 = kind == "nf4";
   const int dev = dst.get_device();
   Runtime& rt = runtime(dev);
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
@@ -212,16 +250,7 @@ std::tuple<EventPtr, std::vector<at::Tensor>> dequantize_async(const at::Tensor&
     TORCH_CHECK(q.get_device() == dev, "dequantize: packed weights on another GPU");
   }
   if (after) after->block(rt.h2d);
-  const auto qk = nf4 ? kernels::QKind::kNF4 : kernels::QKind::kInt8;
-  if (dqs) {
-    const uint8_t* base = ds.data_ptr<uint8_t>();
-    TS_CUDA_CHECK(kernels::dequantize_dq(qk, out_dtype(dst.scalar_type()), dq.data_ptr(), base,
-                                        reinterpret_cast<const float*>(base + coded), dst.data_ptr(), n,
-                                        static_cast<int>(block), rt.sm_count, rt.h2d));
-  } else {
-    TS_CUDA_CHECK(kernels::dequantize(qk, out_dtype(dst.scalar_type()), dq.data_ptr(), ds.data_ptr<float>(),
-                                      dst.data_ptr(), n, static_cast<int>(block), rt.sm_count, rt.h2d));
-  }
+  launch_blockwise(dst, dq, ds, nf4, dqs, block, rt.sm_count, rt.h2d);
   auto done = make_event(dev);
   done->record(rt.h2d);
   return {done, keep};

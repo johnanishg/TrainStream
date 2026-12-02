@@ -67,6 +67,15 @@ def _tensors(out) -> Iterable[torch.Tensor]:
                 yield o
 
 
+def expand_into(dst: torch.Tensor, qw) -> None:
+    """Expand a quantized weight whose packed bytes are in VRAM into dst, on the current
+    stream (the kernels ParamPager.load runs on its copy stream)."""
+    if qw.blockscaled:
+        _C.dequantize_blockscaled(dst.view(qw.shape[0], -1), qw.dev_q, qw.dev_absmax, qw.kind, qw.global_decode)
+    else:
+        _C.dequantize(dst.view(-1), qw.dev_q, qw.dev_absmax, qw.kind, qw.block_size)
+
+
 def pageable_params(model: nn.Module, blocks: Sequence[nn.Module], indices: Iterable[int]) -> Dict[int, List[nn.Parameter]]:
     """Parameters of the given blocks that no module outside the block stack
     owns too (a weight shared with, say, the output layer stays resident)."""
@@ -152,6 +161,16 @@ class ParamPager:
         self.graphed: Set[int] = set()
         self._pinned: Set[int] = set()
         self.on_change = None
+        # ... and the weights expanded for bf16 matmuls (nf4 / int8, block-scaled bytes without
+        # tensor cores): while graphs run, each such block's expansion has a fixed address in one
+        # of two buffers, alternating along the blocks (slot_order), and slot_holds says which
+        # block's weights each buffer holds, in the order of the work queued on the GPU
+        self.slot_order: List[int] = []
+        self.slot_holds: List[Optional[int]] = []
+        self._slot_of: Dict[int, int] = {}
+        self._slot_bufs: List[torch.Tensor] = []
+        self._fill: Dict[int, list] = {}  # block -> [(param, QuantizedWeight)]
+        self._slotted: Dict[int, torch.Tensor] = {}  # id(param) -> its own (empty) tensor, restored after
         frozen_init = frozen_init if frozen_init is not None else {}
         self._shared_frozen: Dict[int, torch.Tensor] = {}
         self.frozen_shared_bytes = 0
@@ -296,7 +315,9 @@ class ParamPager:
         """Before blocks are recorded as CUDA graphs (every block resident: quantized ones
         near, the rest unpaged): the small frozen weights of quantized blocks stay in VRAM
         for good, expansions of tensor-core weights are dropped (a recorded backward expands
-        them itself, at addresses of its own) and the hooks leave the blocks alone."""
+        them itself, at addresses of its own), weights expanded for bf16 matmuls get fixed
+        addresses in two alternating buffers (_bind_slots), and the hooks leave the blocks alone."""
+        self.end_graphs()
         torch.cuda.current_stream(self.device).synchronize()
         for i in sorted(self.quant_blocks):
             self.wait(i)
@@ -304,7 +325,7 @@ class ParamPager:
                 if slot is not None or id(p) in self._pinned:
                     continue
                 if id(p) in self._quant:
-                    if self._native(p) and p.untyped_storage().nbytes():
+                    if p.untyped_storage().nbytes():  # an expansion the pager made: graphs make their own
                         torch.cuda.current_stream(self.device).synchronize()
                         p.untyped_storage().resize_(0)
                     continue
@@ -315,12 +336,92 @@ class ParamPager:
             self._native_expanded[i] = False
             self._keep.pop(i, None)
             self.fresh[i] = False
+            self.allocated[i] = False
+        self._bind_slots()
         torch.cuda.current_stream(self.device).synchronize()
         self.graphed = set(range(self.n))
 
-    def _changed(self) -> None:
+    def _bind_slots(self) -> None:
+        """Point every weight that is expanded for bf16 matmuls into one of two buffers:
+        the k-th such block (slot_order) uses buffer k % 2, at the same offsets as the others,
+        so each block's expansion has a fixed address and the next block's can be written while
+        a block runs. The buffers together hold what the pager's window held (two blocks)."""
+        order, layout, size = [], {}, 0
+        for i in sorted(self.quant_blocks):
+            off, parts = 0, []
+            for p, slot, nbytes in self._entries[i]:
+                qw = self._quant.get(id(p))
+                if qw is None or slot is not None or getattr(qw, "native", False):
+                    continue
+                if qw.dev_q is None:
+                    return  # packed bytes in host RAM (graphs don't run then): nothing bound
+                parts.append((p, qw, off, nbytes))
+                off += -(-nbytes // 256) * 256
+            if parts:
+                order.append(i)
+                layout[i] = parts
+                size = max(size, off)
+        if not order:
+            return
+        bufs = [torch.empty(size, dtype=torch.uint8, device=self.device) for _ in range(min(2, len(order)))]
+        for k, i in enumerate(order):
+            buf = bufs[k % len(bufs)]
+            fill = []
+            for p, qw, off, nbytes in layout[i]:
+                self._slotted[id(p)] = p.data  # its own storage (empty now), for end_graphs
+                p.data = buf[off:off + nbytes].view(p.dtype).view(p.shape)
+                fill.append((p, qw))
+            self._fill[i] = fill
+            self._slot_of[i] = k % len(bufs)
+            self.allocated[i] = True
+        self.slot_order = order
+        self._slot_bufs = bufs
+        self.slot_holds = [None] * len(bufs)
+
+    @property
+    def slot_bytes(self) -> int:
+        return sum(b.numel() for b in self._slot_bufs)
+
+    def fill_slot(self, i: int) -> None:
+        """Expand block i's weights into its buffer, on the current stream: what a CUDA graph
+        records (graphs.py), and what ensure() runs. The kernels are the pager's own."""
+        for p, qw in self._fill[i]:
+            expand_into(p.detach(), qw)
+
+    def ensure(self, i: int) -> None:
+        """Block i is about to run (forward or backward): its weights in its buffer, expanded
+        now, on the current stream, unless the buffer already holds them."""
+        s = self._slot_of.get(i)
+        if s is not None and self.slot_holds[s] != i:
+            self.fill_slot(i)
+            self.slot_holds[s] = i
+
+    def filled(self, i: int) -> None:
+        """A replayed graph expanded block i into its buffer."""
+        self.slot_holds[self._slot_of[i]] = i
+
+    def end_graphs(self) -> None:
+        """Graphs dropped: the pager serves every block again, and weights bound to the
+        buffers get their own (empty) storage back, expanded on demand as before."""
+        self.graphed = set()
+        if not self._slotted:
+            return
+        torch.cuda.synchronize(self.device)  # nothing may still read the buffers
+        for i in self.slot_order:
+            for p, _ in self._fill.get(i, ()):
+                own = self._slotted.pop(id(p), None)
+                if own is not None:
+                    p.data = own
+            self.allocated[i] = False
+            self.fresh[i] = False
+        self._slotted.clear()
+        self._fill.clear()
+        self._slot_of.clear()
+        self.slot_order, self.slot_holds, self._slot_bufs = [], [], []
+
+    def _changed(self, why: Optional[str] = None) -> None:
         if self.on_change is not None:
-            self.on_change()
+            self.on_change(why)
 
     # -- moving a block between VRAM and host RAM (between steps) ---------------
     def page(self, i: int, frozen_init: Optional[Dict[int, torch.Tensor]] = None) -> None:
@@ -449,6 +550,9 @@ class ParamPager:
                                          if s is not None and not self._resident_trainable(i, s)]
         if slots:
             self.opt.engine.wait_issued(slots)  # host copies hold this step's update
+        if self._slotted and i in self._slot_of:
+            self.ensure(i)  # bound to a graphs buffer (only a block-level load_state_dict gets here)
+            return
         if not self.allocated[i] or expand_native:
             for p, slot, nbytes in entries:
                 if self._resident_trainable(i, slot) or id(p) in self._pinned:
@@ -563,7 +667,7 @@ class ParamPager:
             other.wait()
 
     def release(self, i: int) -> None:
-        if i not in self.paged or not self.allocated[i]:
+        if i not in self.paged or not self.allocated[i] or i in self._slot_of:
             return
         self.wait(i)  # an unconsumed prefetch must land before its memory is reused
         for p, slot, _ in self._entries[i]:
@@ -584,7 +688,7 @@ class ParamPager:
         """Make every block resident (e.g. before unwrap). Quantized weights are
         expanded for good: the model then holds their dequantized values."""
         self._changed()
-        self.graphed = set()
+        self.end_graphs()
         for i in sorted(self.quant_blocks):
             for p, _, _ in self._entries[i]:
                 qw = self._quant.get(id(p))
@@ -673,6 +777,8 @@ class ParamPager:
             dev = self.device if torch.cuda.is_available() else None
             return qw.dequantize(dev).cpu()
         if slot is not None:
+            if self.opt.engine is None:  # resident optimizer: it updates the weight in VRAM, the only copy
+                return p.detach().to("cpu", copy=True)
             self.opt.engine.wait_issued([slot])
         return self._source(p, slot).view(p.shape).clone()
 
@@ -684,11 +790,16 @@ class ParamPager:
             for name, p in self._named(i):
                 key = prefix + name
                 if key in state_dict:
+                    if slots[id(p)] is not None and self.opt.engine is None:
+                        continue  # resident optimizer: the weight in VRAM is the value, as state_dict has it
                     state_dict[key] = self.host_value(p, slots[id(p)])
         return hook
 
     def _make_load_pre(self, i: int):
         def hook(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+            if i in self.graphed:
+                self._changed("a block loaded a state dict")  # graphs dropped: buffers unbound
+                self.end_graphs()
             if i in self.paged:
                 # a partial load (strict=False, e.g. adapters only) must leave the rest as it is:
                 # a quantized weight's expansion is not exactly its value (and is empty for one
@@ -722,7 +833,8 @@ class ParamPager:
                     if new.native:
                         p.untyped_storage().resize_(0)
                 elif slot is not None:
-                    self.opt.engine.sync_host_from_param(slot)
+                    if self.opt.engine is not None:  # (a resident optimizer reads the weight in VRAM)
+                        self.opt.engine.sync_host_from_param(slot)
                 else:
                     host = self._host_frozen[id(p)]
                     host.copy_(p.detach().reshape(-1))

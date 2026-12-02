@@ -83,7 +83,10 @@ class _ParamGuard(TorchFunctionMode):
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
         opt = self.opt
-        if opt._pending_ids:
+        # (not while a CUDA graph is being recorded: waiting would synchronize a capturing stream,
+        # and graphs record only with the optimizer in VRAM, nothing in flight. A guard left by an
+        # optimizer that was never detached could otherwise match a recycled address and wait.)
+        if opt._pending_ids and not torch.cuda.is_current_stream_capturing():
             name = getattr(func, "__name__", "")
             if name in ("__get__", "__set__"):
                 if getattr(getattr(func, "__self__", None), "__name__", "") in _META_ATTRS:

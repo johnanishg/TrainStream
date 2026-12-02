@@ -355,7 +355,10 @@ class PinnedAllocator {
   void* allocate(size_t bytes, bool mapped, bool cached, const std::string& tag) {
     const size_t size = round_size(std::max<size_t>(bytes, 64));
     std::lock_guard<std::mutex> lock(mu_);
-    reclaim_pending_locked();
+    if (!capturing_now()) {
+      flush_deferred_locked();
+      reclaim_pending_locked();
+    }
 
     if (cached) {
       auto& fl = free_[mapped ? 1 : 0];
@@ -410,6 +413,51 @@ class PinnedAllocator {
     live_bytes_ -= info.size;
     --live_blocks_;
     tag_bytes_[info.tag] -= info.size;
+    // A tensor freed while this thread records a CUDA graph (Python's garbage collector can
+    // run in the middle of a recording): fencing (event records) and cudaFreeHost are not
+    // allowed then, and would break the recording. The block is set aside, untouched and not
+    // reused, and released by the next release or allocation outside a recording.
+    if (capturing_now()) {
+      deferred_.push_back(ptr);
+      return;
+    }
+    flush_deferred_locked();
+    finish_release_locked(ptr);
+  }
+
+  // Whether this thread's current stream on the current device, or on any device TrainStream
+  // uses, is recording a CUDA graph (or its state cannot be read, which is treated the same way).
+  static bool capturing_now() {
+    auto capturing = [](int dev) {
+      cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(compute_stream(dev), &st) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+      }
+      return st != cudaStreamCaptureStatusNone;
+    };
+    int cur = -1;
+    if (cudaGetDevice(&cur) != cudaSuccess) {
+      (void)cudaGetLastError();
+      cur = -1;
+    }
+    if (cur >= 0 && capturing(cur)) return true;
+    for (int dev : initialized_devices())
+      if (dev != cur && capturing(dev)) return true;
+    return false;
+  }
+
+  void flush_deferred_locked() {
+    while (!deferred_.empty()) {
+      void* ptr = deferred_.front();
+      deferred_.pop_front();
+      if (blocks_.count(ptr)) finish_release_locked(ptr);
+    }
+  }
+
+  // The rest of release(): free the block, or fence it and hand it to the cache / arena.
+  void finish_release_locked(void* ptr) {
+    auto& info = blocks_.at(ptr);
     if (!info.cached && !info.arena) {
       log_locked("free", info.size, info.tag);
       free_block_locked(ptr);
@@ -672,6 +720,7 @@ class PinnedAllocator {
   std::unordered_map<void*, BlockInfo> blocks_;
   std::multimap<size_t, void*> free_[2];
   std::deque<Pending> pending_;
+  std::deque<void*> deferred_;  // released during a CUDA graph recording, not yet fenced or freed
   std::deque<LogEntry> log_;
   std::map<std::string, int64_t> tag_bytes_;
   size_t live_bytes_ = 0, peak_live_bytes_ = 0, live_blocks_ = 0;

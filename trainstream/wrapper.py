@@ -955,13 +955,15 @@ def wrap(
             bit-identical. "auto" (default) records them between two steps
             once TrainStream has settled on running with nothing moving
             during a step (the optimizer in VRAM, every block's weights in
-            VRAM as bf16 or as fp8 / nvfp4 on tensor cores, activations kept,
-            one process) and the blocks' inputs have had the same shapes for
-            two steps; anything else (no gradients, eval mode, other input
-            shapes, two forwards before a backward, activation checkpointing,
-            changed adapters) runs eagerly as before (trainstream.graphs has
-            the full list). The graphs hold one step's activations in a
-            memory pool of their own. A training forward through graphed
+            VRAM as bf16, as fp8 / nvfp4 on tensor cores or as nf4 / int8
+            packed bytes, activations kept, one process) and the blocks'
+            inputs have had the same shapes for two steps; anything else (no
+            gradients, eval mode, other input shapes, two forwards before a
+            backward, activation checkpointing, changed adapters) runs
+            eagerly as before (trainstream.graphs has the full list). The
+            graphs hold one step's activations in a memory pool of their own;
+            nf4 / int8 weights are expanded into two buffers of one block
+            each, the next block's inside each block's graph. A training forward through graphed
             blocks leaves a Hugging Face KV cache empty (training never reads
             it). memory_report()["graphs"] shows the state, replays and why
             any call ran eagerly. True: the same, and a warning when the run

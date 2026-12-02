@@ -9,10 +9,21 @@ same kernels on the same memory, so results are bit-identical to the eager step.
 
 When it engages ("auto", the default): once TrainStream has settled and runs with nothing
 moving during a step: the optimizer in VRAM (resident mode), every block's weights in
-VRAM (bf16, or fp8 / nvfp4 multiplied on tensor cores), activations kept in VRAM (none
-paged or recomputed), no MoE paging, one process. The blocks' inputs must have had the
-same shapes, dtypes and keyword arguments for two training steps in a row; graphs are
-recorded between two steps (memory_report()["events"] says when, and how long it took).
+VRAM (bf16; fp8 / nvfp4 multiplied on tensor cores; or nf4 / int8 packed bytes), activations
+kept in VRAM (none paged or recomputed), no MoE paging, one process. The blocks' inputs must
+have had the same shapes, dtypes and keyword arguments for two training steps in a row;
+graphs are recorded between two steps (memory_report()["events"] says when, and how long it
+took).
+
+Weights expanded for bf16 matmuls (nf4, int8; block-scaled bytes without tensor cores): the
+pager expands each block's weights before it runs, on a copy stream beside the compute, into
+memory it allocates each time. A graph needs fixed addresses, so while graphs run these weights
+live in two buffers of one block's size each (what the pager's window of two blocks held): the
+blocks take turns, block k of them in buffer k % 2. Each block's forward graph also expands the
+next block's weights into the other buffer, as a branch of the same graph that runs beside the
+block's own kernels, and each backward graph the previous block's: the overlap the copy stream
+gave. ParamPager.slot_holds tracks which block each buffer holds; a block about to run whose
+weights are not there (after an eager forward, a forward without its backward) expands them first.
 
 What runs eagerly instead, exactly as without graphs:
   - forwards without gradients, in eval mode, or under inference mode, torch.compile, a
@@ -39,6 +50,7 @@ another forward has run raises an error instead of returning wrong gradients.
 
 from __future__ import annotations
 
+import gc
 import time
 import warnings
 import weakref
@@ -47,6 +59,8 @@ from typing import Dict, List, Optional
 import torch
 import torch.utils._pytree as pytree
 from torch import nn
+
+from .paging import _tensors as _out_tensors
 
 MAX_CAPTURES = 4  # recordings in one run (the first and each new input shape), then the graphs stay off
 STABLE_STEPS = 2  # training steps with the same block inputs before they are recorded
@@ -165,9 +179,27 @@ class _Graphed:
         self.gen = 0
         self.pending: Optional[weakref.ref] = None
         self.counted: list = []  # (stats dict, per-forward increments) seen while recording the forward
+        # weights expanded for bf16 matmuls (nf4 / int8): the pager whose buffers hold them, and the
+        # block whose weights each graph also expands into the other buffer while this one runs
+        self.slots = None
+        self.fwd_fill: Optional[int] = None
+        self.bwd_fill: Optional[int] = None
+        self.dropped = False
+        self.shares_input = False  # static_in[0] is the previous block's static_out[0]
 
     def alive(self) -> bool:
         return self.pending is not None and self.pending() is not None
+
+    def ready(self) -> None:
+        """This block's weights in its buffer before a replay reads them."""
+        if self.slots is None:
+            return
+        if self.dropped:
+            raise RuntimeError(
+                f"TrainStream: block {self.i} ran as a CUDA graph, and the graphs were dropped (the model or "
+                f"the memory plan changed) before this backward ran. Run backward before changing the model, "
+                f"or pass cuda_graphs=False to wrap().")
+        self.slots.ensure(self.i)
 
 
 class _Replay(torch.autograd.Function):
@@ -177,7 +209,10 @@ class _Replay(torch.autograd.Function):
         for s, x in zip(g.static_in, inputs[:n]):
             if s.data_ptr() != x.data_ptr():
                 s.copy_(x)
+        g.ready()
         g.fwd.replay()
+        if g.fwd_fill is not None:
+            g.slots.filled(g.fwd_fill)
         for d, delta in g.counted:  # what the block's Python code counts per forward (fused.FRONT_STATS)
             for k, v in delta.items():
                 d[k] += v
@@ -207,7 +242,10 @@ class _Replay(torch.autograd.Function):
                 s.zero_()
             elif s.data_ptr() != gr.data_ptr():
                 s.copy_(gr)
+        g.ready()
         g.bwd.replay()
+        if g.bwd_fill is not None:
+            g.slots.filled(g.bwd_fill)
         g.pending = None
         n = len(g.static_in)
         out = list(g.static_gin)
@@ -247,7 +285,12 @@ class BlockGraphs:
         self._noted: set = set()
         self._token = None
         self._ptrs = None
-        self.stats = dict(captures=0, capture_s=0.0, pool_bytes=0, replays=0, eager={})
+        self._slots = None  # the pager while graphs run with weights in its two buffers
+        # per block, whether its first tensor input was the previous block's first output in the
+        # last observed forward (a plain decoder stack): then the recorded graphs share that buffer
+        self._out_ptr: Dict[int, Optional[int]] = {}
+        self._chain: Dict[int, bool] = {}
+        self.stats = dict(captures=0, capture_s=0.0, pool_bytes=0, buffer_bytes=0, replays=0, eager={})
 
     # -- install / remove --------------------------------------------------------------------
     def install(self) -> None:
@@ -260,11 +303,14 @@ class BlockGraphs:
                 return self._call(_i, args, kwargs)
             b.forward = fwd
         self._handles.append(self.model.register_forward_pre_hook(self._root_pre))
+        # before the blocks' own load hooks run (they need the pager's ordinary storage back) and after
+        self._handles.append(self.model._register_load_state_dict_pre_hook(
+            lambda *a, **k: self.invalidate("the model loaded a state dict")))
         self._handles.append(self.model.register_load_state_dict_post_hook(
             lambda module, keys: self.invalidate("the model loaded a state dict")))
         pager = self.session.pager
         if pager is not None:
-            pager.on_change = lambda: self.invalidate("the memory plan changed")
+            pager.on_change = lambda why=None: self.invalidate(why or "the memory plan changed")
 
     def remove(self) -> None:
         self._drop()
@@ -282,9 +328,13 @@ class BlockGraphs:
             pager.on_change = None
 
     def _drop(self) -> None:
+        if self.captured is not None:
+            for g in self.captured:
+                g.dropped = True
         pager = self.session.pager
         if pager is not None:
-            pager.graphed = set()  # the pager serves every block again
+            pager.end_graphs()  # the pager serves every block again
+        self._slots = None
         if self.captured is not None:
             self.captured = None
             torch.cuda.synchronize(self.device)
@@ -317,6 +367,7 @@ class BlockGraphs:
     # -- per call -------------------------------------------------------------------------------
     def _root_pre(self, module, args):
         self._fwd = None
+        self._out_ptr.clear()
 
     def _note(self, why: str) -> None:
         self.stats["eager"][why] = self.stats["eager"].get(why, 0) + 1
@@ -324,48 +375,70 @@ class BlockGraphs:
             self._noted.add(why)
             self.session.events.append(f"CUDA graphs: a block ran eagerly ({why})")
 
+    def _eager(self, i: int, args, kwargs):
+        """Block i run as it is, outside the graphs. While graphs run with weights in the pager's
+        two buffers, its weights go into its buffer first, and again before its backward."""
+        slots = self._slots
+        if slots is None or i not in slots._slot_of:
+            return self._orig[i](*args, **kwargs)
+        slots.ensure(i)
+        out = self._orig[i](*args, **kwargs)
+        if torch.is_grad_enabled():
+            for t in _out_tensors(out):
+                if t.requires_grad:
+                    t.register_hook(lambda _g, i=i: self._before_backward(i))
+        return out
+
+    def _before_backward(self, i: int) -> None:
+        pager = self.session.pager
+        if pager is None:
+            return
+        if i in pager._slot_of:
+            pager.ensure(i)
+        elif i not in pager.graphed and i in pager.paged:
+            pager._on_grad(i)  # the graphs were dropped since this forward: the pager loads the block
+
     def _call(self, i: int, args, kwargs):
-        orig = self._orig[i]
         if self.state == "off" or self._busy:
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         if not self.blocks[i].training:
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         why = _blocking_context()
         if why is not None:
             if why != "gradients off":
                 self._note(why)
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         kw = _strip_cache(i, kwargs)
         if kw is None:
             self._note("a KV cache that already holds tokens")
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         leaves, spec = pytree.tree_flatten((args, kw))
         sigs = tuple(_leaf_sig(x) for x in leaves)
         if any(s is None for s in sigs) or not any(s[0] == "T" for s in sigs):
             self._note("an input that is not a tensor or a plain value")
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         if any(s[0] == "T" and s[3] != self.device for s in sigs):
             self._note("an input on another device")
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         autocast = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
         order = getattr(self.blocks[i], "_ts_sdpa_order", None)
         sig = (spec, sigs, autocast, tuple(order) if order else None)
         if self.state == "watching":
             self._observe(i, sig, leaves)
-            return orig(*args, **kwargs)
+            return self._track(i, leaves, self._eager(i, args, kwargs))
         g = self.captured[i]
         if sig != g.sig:
             self._note("inputs other than the recorded ones")
             self._observe(i, sig, leaves)
-            return orig(*args, **kwargs)
+            return self._track(i, leaves, self._eager(i, args, kwargs))
         if self._fwd is None or i == 0:
             self._fwd = self._forward_check()
         if self._fwd:
             self._note(self._fwd)
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         if g.alive():
             self._note("the previous forward's backward has not run yet")
-            return orig(*args, **kwargs)
+            return self._eager(i, args, kwargs)
         tensors = [x for x in leaves if torch.is_tensor(x)]
         outs = _Replay.apply(g, *tensors, *g.params)
         self.stats["replays"] += 1
@@ -374,6 +447,14 @@ class BlockGraphs:
         it = iter(outs)
         flat = [next(it) if c is _TENSOR else c for c in g.out_consts]
         return pytree.tree_unflatten(flat, g.out_spec)
+
+    def _track(self, i: int, leaves, out):
+        """Note whether block i was fed the previous block's output as it is."""
+        first = next((x for x in leaves if torch.is_tensor(x)), None)
+        self._chain[i] = i > 0 and first is not None and self._out_ptr.get(i - 1) == first.data_ptr()
+        o = next(iter(_out_tensors(out)), None)
+        self._out_ptr[i] = o.data_ptr() if o is not None else None
+        return out
 
     def _observe(self, i: int, sig, leaves) -> None:
         """Remember a training call's signature (and, for block 0 and any block whose inputs
@@ -467,16 +548,31 @@ class BlockGraphs:
         self._drop()
         self._watched = 0
         self._collect()
+        chain = dict(self._chain)
         why = ineligible(self.session)
         if why is not None:
             self.turn_off(why)
             return
         dev = self.device
         pager = self.session.pager
+        fwd_fill: Dict[int, int] = {}
+        bwd_fill: Dict[int, int] = {}
         if pager is not None:
             # the blocks' small frozen weights stay in VRAM for good, expanded tensor-core weights
-            # go (the recorded backward expands them itself), and the pager leaves the blocks alone
+            # go (the recorded backward expands them itself), weights expanded for bf16 matmuls get
+            # two alternating buffers, and the pager leaves the blocks alone
             pager.prepare_graphs()
+            # With the buffers, the k-th such block runs from buffer k % 2. A step runs the blocks
+            # forward, then backward: each block's forward graph also expands the next block into
+            # the other buffer, each backward graph the previous one, as the pager prefetched them.
+            # At both turns the other buffer already holds the right block (the last forward's
+            # neighbour, then the first two blocks for the next step), so those graphs expand nothing.
+            order = pager.slot_order
+            for k in range(1, len(order) - 1):
+                fwd_fill[order[k]] = order[k + 1]
+                bwd_fill[order[k]] = order[k - 1]
+        slots = pager if pager is not None and pager.slot_order else None
+        side = torch.cuda.Stream(dev) if slots is not None else None
         n = len(self.blocks)
         t0 = time.perf_counter()
         torch.cuda.synchronize(dev)
@@ -487,8 +583,14 @@ class BlockGraphs:
         stream.wait_stream(torch.cuda.current_stream(dev))
         pool = torch.cuda.graph_pool_handle()
         self._busy = True
+        where = "preparing"
         set_stale = getattr(torch.autograd.graph, "set_override_stale_capture_stream", None)
         quiet = None
+        # No garbage collection while recording: an object it frees there (an earlier model's
+        # optimizer engine or pinned memory, say) may make CUDA calls a recording cannot contain.
+        # torch.cuda.graph collects before each recording; whatever is left waits until after.
+        collecting = gc.isenabled()
+        gc.disable()
         try:
             if set_stale is not None:
                 set_stale(True)
@@ -516,7 +618,22 @@ class BlockGraphs:
                     if p.requires_grad and id(p) not in seen:
                         seen.add(id(p))
                         g.params.append(p)
+                if slots is not None and i in slots._slot_of:
+                    g.slots, g.fwd_fill, g.bwd_fill = slots, fwd_fill.get(i), bwd_fill.get(i)
                 graphed.append(g)
+
+            def record(g, graph, fill, body):
+                """Record body() as `graph`; with a fill, block `fill`'s expansion into its buffer
+                runs beside it, on a stream of its own inside the same graph."""
+                with torch.cuda.graph(graph, pool=pool, stream=stream):
+                    if fill is not None:
+                        side.wait_stream(stream)
+                        with torch.cuda.stream(side):
+                            slots.fill_slot(fill)
+                    out = body()
+                    if fill is not None:
+                        stream.wait_stream(side)
+                return out
 
             def run(g):
                 it = iter(g.static_in)
@@ -550,7 +667,12 @@ class BlockGraphs:
             # a stream of its own and redirects them (set_override_stale_capture_stream above)
             warnings.filterwarnings("ignore", message="The AccumulateGrad node's stream", category=UserWarning)
             with torch.cuda.stream(stream):
+                untouched = {}  # blocks that leave their first input as it is (it may be shared)
                 for g in graphed:  # warm-up: lazy initialization stays out of the recordings
+                    where = f"warm-up of block {g.i}"
+                    if g.slots is not None:
+                        g.slots.ensure(g.i)
+                    v0 = g.static_in[0]._version
                     for _ in range(2):
                         cms = contexts(g)
                         enter(cms)
@@ -563,15 +685,24 @@ class BlockGraphs:
                         finally:
                             leave(cms)
                         del outs
+                    untouched[g.i] = g.static_in[0]._version == v0
                 lowp._CACHE.clear()
                 stream.synchronize()
                 for g in graphed:  # forwards in the order they run ...
+                    where = f"forward of block {g.i}"
+                    # A block fed the previous block's output as it is reads it where that block's
+                    # graph wrote it: no buffer of its own, no copy per call (_Replay copies only
+                    # when it is given something else, e.g. after an eager block)
+                    prev = graphed[g.i - 1] if g.i > 0 else None
+                    if prev is not None and chain.get(g.i) and untouched.get(g.i) and prev.static_out \
+                            and _same_buffer(prev.static_out[0], g.static_in[0]):
+                        g.static_in[0] = prev.static_out[0]
+                        g.shares_input = True
                     cms = contexts(g)
                     enter(cms)
                     counts_before = [dict(d) for d in counters]
                     try:
-                        with torch.cuda.graph(g.fwd, pool=pool, stream=stream):
-                            out = run(g)
+                        out = record(g, g.fwd, g.fwd_fill, lambda: run(g))
                     finally:
                         leave(cms)
                     for d, b in zip(counters, counts_before):
@@ -586,17 +717,21 @@ class BlockGraphs:
                     g.out_diff = [bool(o.requires_grad) for o in g.static_out]
                     lowp._CACHE.clear()
                 for g in reversed(graphed):  # ... then the backwards, last block first
+                    where = f"backward of block {g.i}"
                     req_out, req_in = grads_of(g, g.static_out)
                     g.static_gout = [torch.empty_like(o) if o.requires_grad else None for o in g.static_out]
+                    nxt = graphed[g.i + 1] if g.i + 1 < n else None
+                    if nxt is not None and nxt.shares_input and g.static_gout and g.static_gout[0] is not None \
+                            and nxt.static_gin and nxt.static_gin[0] is not None \
+                            and _same_buffer(nxt.static_gin[0], g.static_gout[0]):
+                        g.static_gout[0] = nxt.static_gin[0]  # the gradient where the next block's graph wrote it
                     grads = None
                     if req_out and req_in:
                         cms = contexts(g)
                         enter(cms)
                         try:
-                            with torch.cuda.graph(g.bwd, pool=pool, stream=stream):
-                                grads = torch.autograd.grad(req_out, req_in,
-                                                            [s for s in g.static_gout if s is not None],
-                                                            allow_unused=True)
+                            grads = record(g, g.bwd, g.bwd_fill, lambda: torch.autograd.grad(
+                                req_out, req_in, [s for s in g.static_gout if s is not None], allow_unused=True))
                         finally:
                             leave(cms)
                     it = iter(grads or ())
@@ -614,15 +749,18 @@ class BlockGraphs:
             torch.cuda.synchronize(dev)
             torch.cuda.empty_cache()
             msg = f"{type(exc).__name__}: {exc}".splitlines()[0][:240]
-            self.turn_off(f"recording failed: {msg}")
+            self.turn_off(f"recording failed ({where}): {msg}")
             return
         finally:
             self._busy = False
+            if collecting:
+                gc.enable()
             if set_stale is not None:
                 set_stale(False)
             if quiet is not None:
                 quiet.__exit__(None, None, None)
         self.captured = graphed
+        self._slots = slots
         self._token = self._state_token()
         self._ptrs = self._param_ptrs()
         self._samples.clear()
@@ -632,17 +770,24 @@ class BlockGraphs:
         self.stats["captures"] += 1
         self.stats["capture_s"] += dt
         self.stats["pool_bytes"] = pool_bytes
+        self.stats["buffer_bytes"] = slots.slot_bytes if slots is not None else 0
         lead = next(s for s in sigs[0][1] if s[0] == "T")
+        held = ""
+        if slots is not None:
+            kinds = sorted({qw.kind for i in slots.slot_order for _, qw in slots._fill[i]})
+            held = (f"; {'/'.join(kinds)} weights of {len(slots.slot_order)} blocks expanded into "
+                    f"{len(slots._slot_bufs)} buffers of {slots.slot_bytes / len(slots._slot_bufs) / 2**30:.2f} GiB, "
+                    f"the next block's beside each graph")
         self.session.events.append(
             f"CUDA graphs: {n} blocks recorded, forward and backward ({dt:.1f} s; {pool_bytes / 2**30:.2f} GiB held "
-            f"for one step's activations), for inputs {list(lead[1])} {str(lead[2]).replace('torch.', '')}: each "
-            f"block now runs as one graph launch each way")
+            f"for one step's activations{held}), for inputs {list(lead[1])} {str(lead[2]).replace('torch.', '')}: "
+            f"each block now runs as one graph launch each way")
 
     def describe(self) -> dict:
         return dict(mode=self.mode, state=self.state, reason=self.reason, blocks=len(self.blocks),
                     captures=self.stats["captures"], capture_s=round(self.stats["capture_s"], 3),
-                    pool_bytes=self.stats["pool_bytes"], replays=self.stats["replays"],
-                    eager=dict(self.stats["eager"]))
+                    pool_bytes=self.stats["pool_bytes"], buffer_bytes=self.stats["buffer_bytes"],
+                    replays=self.stats["replays"], eager=dict(self.stats["eager"]))
 
 
 class _TensorSlot:
@@ -651,6 +796,12 @@ class _TensorSlot:
 
 
 _TENSOR = _TensorSlot()
+
+
+def _same_buffer(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether one recorded graph's tensor can stand in for another's static buffer."""
+    return (a.shape == b.shape and a.dtype == b.dtype and a.device == b.device and a.stride() == b.stride()
+            and a.requires_grad == b.requires_grad)
 
 
 def _same_but_grad(a, b) -> bool:
@@ -701,15 +852,8 @@ def ineligible(session, scan: bool = True) -> Optional[str]:
     if session.expert_pagers:
         return "MoE experts are paged"
     pager = session.pager
-    if pager is not None:
-        if pager.remote:
-            return "blocks stream from host RAM"
-        for i in (pager.quant_blocks if scan else ()):
-            for p, _, _ in pager._entries[i]:
-                qw = pager._quant.get(id(p))
-                if qw is not None and not getattr(qw, "native", False):
-                    return (f"{qw.kind} weights are expanded block by block (graphs need weights the matmuls read "
-                            f"as stored: bf16, or fp8 / nvfp4 on tensor cores)")
+    if pager is not None and pager.remote:
+        return "blocks stream from host RAM"
     from torch.nn.modules import module as _mod
     if _mod._global_forward_hooks or _mod._global_forward_pre_hooks or _mod._global_backward_hooks:
         return "global module hooks are registered"
